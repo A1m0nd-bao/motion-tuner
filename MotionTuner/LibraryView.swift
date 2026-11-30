@@ -48,6 +48,10 @@ struct LibraryView: View {
                                 }
                                 .tag(item.listID)
                                 .padding(.vertical, 3)
+                                .contentShape(Rectangle())
+                                .simultaneousGesture(TapGesture().onEnded {
+                                    model.openFromSelection(item.listID)
+                                })
                                 .contextMenu {
                                     Button("拉取并打开") { Task { await model.pull(item) } }
                                 }
@@ -58,6 +62,10 @@ struct LibraryView: View {
             }
             .listStyle(.sidebar)
             .searchable(text: $query, prompt: "搜索名称或分类")
+            .onChange(of: model.selectedListID) { _, newID in
+                guard let newID else { return }
+                model.openFromSelection(newID)
+            }
 
             VStack(alignment: .leading, spacing: 8) {
                 Text(model.catalogDetail)
@@ -69,12 +77,12 @@ struct LibraryView: View {
                     Button("拉取并打开") { model.pullSelected() }
                         .disabled(model.selectedItem == nil)
                 }
-                if !model.workFolderPath.isEmpty {
-                    Text(model.workFolderPath)
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(2)
-                }
+                Button("更改存放文件夹") { model.chooseWorkFolder() }
+                Text(model.workFolderDisplay.isEmpty ? "~/Desktop/动效调参" : model.workFolderDisplay)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(2)
+                    .textSelection(.enabled)
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)

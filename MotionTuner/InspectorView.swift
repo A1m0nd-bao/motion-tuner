@@ -12,7 +12,7 @@ struct InspectorView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("参数")
                         .font(.headline)
-                    Text("打开或拉取一条动效后，这里列出能写回的时长、缓动和弹簧。单位跟在每个数旁边。")
+                    Text("点左侧一条动效后，这里列出能写回的时长、缓动和弹簧。单位跟在每个数旁边。")
                         .foregroundStyle(.secondary)
                 }
                 .padding(16)

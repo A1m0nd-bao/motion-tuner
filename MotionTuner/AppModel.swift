@@ -9,13 +9,19 @@ final class AppModel: ObservableObject {
     @Published var selectedListID: String?
     @Published var document: OpenDocument?
     @Published var isBusy = false
-    @Published var status = "准备打开本机 HTML，或从站点拉取当前发布的 Web / Motion 条目。"
+    @Published var status = "点左侧一条目录，预览会打开在这里。文件默认存在桌面的「动效调参」。"
     @Published var errorMessage: String?
     @Published var workFolderPath = ""
 
     let engine: TunerEngine?
     private let site = URL(string: "https://a1m0nd-bao.github.io/loci-motion-preview/")!
+    private let workFolderDefaultsKey = "workFolderPath"
     private var previewGeneration = 0
+    private var openGeneration = 0
+    private var openingListID: String?
+    private var selectionTicket = 0
+    private var pendingSelectionID: String?
+    private var busyCount = 0
 
     init() {
         var loaded: TunerEngine?
@@ -25,10 +31,21 @@ final class AppModel: ObservableObject {
             errorMessage = error.localizedDescription
         }
         engine = loaded
-        if let saved = UserDefaults.standard.string(forKey: "workFolderPath") {
+        if let saved = UserDefaults.standard.string(forKey: workFolderDefaultsKey) {
             workFolderPath = saved
         }
+        _ = ensureWorkFolder()
         Task { await refreshCatalogs() }
+    }
+
+    var workFolderDisplay: String {
+        let path = workFolderPath
+        guard !path.isEmpty else { return "" }
+        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+        if path == home { return "~" }
+        let prefix = home.hasSuffix("/") ? home : home + "/"
+        if path.hasPrefix(prefix) { return "~/" + path.dropFirst(prefix.count) }
+        return path
     }
 
     var selectedItem: CatalogItem? {
@@ -38,8 +55,8 @@ final class AppModel: ObservableObject {
 
     func refreshCatalogs() async {
         guard let engine else { return }
-        isBusy = true
-        defer { isBusy = false }
+        beginBusy()
+        defer { endBusy() }
         do {
             let sources = try await Self.downloadCatalogs(from: site)
             let index = try engine.parseCatalogs(sources)
@@ -47,6 +64,15 @@ final class AppModel: ObservableObject {
             let counts = index.groups.map { "\($0.title) \($0.items.count)" }.joined(separator: " · ")
             catalogDetail = "已读取线上目录。\(counts)。根目录 manifest.json 不在这里，那是 Lottie / 视频 / GIF。"
             status = catalogDetail
+            if let item = selectedItem {
+                if document?.catalogListID == item.listID, document?.dirty == true {
+                    status = "目录已更新。当前条目还有未存储的修改，没有重新下载。"
+                } else {
+                    pendingSelectionID = nil
+                    selectionTicket += 1
+                    await openCatalogItem(item, forceDownload: true)
+                }
+            }
         } catch {
             errorMessage = "目录拉取失败：\(error.localizedDescription)"
             catalogDetail = "目录还没有读到。可以先打开本机 HTML。"
@@ -69,6 +95,31 @@ final class AppModel: ObservableObject {
         Task { await self.loadLocal(urls) }
     }
 
+    func openFromSelection(_ listID: String) {
+        guard let item = groups.flatMap(\.items).first(where: { $0.listID == listID }) else { return }
+        if selectedListID != listID {
+            selectedListID = listID
+        }
+        if openingListID == listID { return }
+        if document?.catalogListID == listID {
+            pendingSelectionID = nil
+            selectionTicket += 1
+            Task { await openCatalogItem(item, forceDownload: false) }
+            return
+        }
+        if pendingSelectionID == listID { return }
+        pendingSelectionID = listID
+        selectionTicket += 1
+        let ticket = selectionTicket
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard ticket == self.selectionTicket else { return }
+            if self.pendingSelectionID == listID { self.pendingSelectionID = nil }
+            guard self.selectedListID == listID else { return }
+            await self.openCatalogItem(item, forceDownload: false)
+        }
+    }
+
     func pullSelected() {
         guard let item = selectedItem else {
             errorMessage = "先在左侧选一条 Web 或 Motion 条目。"
@@ -78,32 +129,30 @@ final class AppModel: ObservableObject {
     }
 
     func pull(_ item: CatalogItem) async {
-        guard let engine else { return }
-        guard let root = ensureWorkFolder() else { return }
-        isBusy = true
-        status = "正在拉取 \(item.name)…"
-        defer { isBusy = false }
-        do {
-            var doc = try await download(item, engine: engine, workRoot: root)
-            try overlaySidecar(into: &doc)
-            adopt(doc)
-            status = "已拉取 \(item.name)。改数字会刷新预览，存储才写回源文件。"
-        } catch {
-            errorMessage = "拉取失败：\(error.localizedDescription)"
-        }
+        pendingSelectionID = nil
+        selectionTicket += 1
+        selectedListID = item.listID
+        await openCatalogItem(item, forceDownload: true)
     }
 
     func chooseWorkFolder() {
         let panel = NSOpenPanel()
-        panel.title = "存放拉取副本"
-        panel.message = "站点文件会按 Web v1、Web v2、Web v3、Motion 示例分开放在这个文件夹。"
+        panel.title = "更改存放文件夹"
+        panel.message = "以后拉取的文件会放在这里，仍按 Web v1、Web v2、Web v3、Motion 示例分组。不改的话就用桌面的「动效调参」。"
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
         panel.prompt = "使用此文件夹"
+        if !workFolderPath.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: workFolderPath, isDirectory: true)
+        }
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        UserDefaults.standard.set(url.path, forKey: "workFolderPath")
-        workFolderPath = url.path
+        if isForbiddenWorkFolder(url) {
+            errorMessage = "桌面的 motion-tuner 是这个 App 的代码目录，不能当作存放文件夹。"
+            return
+        }
+        rememberWorkFolder(url)
+        status = "之后的副本会放在 \(workFolderDisplay)。"
     }
 
     func setNumber(id: String, _ number: Double) {
@@ -170,6 +219,10 @@ final class AppModel: ObservableObject {
         panel.canCreateDirectories = true
         panel.prompt = "存储到这里"
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        if isForbiddenWorkFolder(url) {
+            errorMessage = "桌面的 motion-tuner 是这个 App 的代码目录，不能写进去。"
+            return
+        }
         do {
             var copy = doc
             try write(&copy, to: url, rebind: true)
@@ -192,13 +245,68 @@ final class AppModel: ObservableObject {
     }
 
     private func ensureWorkFolder() -> URL? {
-        if !workFolderPath.isEmpty {
-            let url = URL(fileURLWithPath: workFolderPath)
-            if FileManager.default.fileExists(atPath: url.path) { return url }
+        let saved = workFolderPath.isEmpty ? nil : URL(fileURLWithPath: (workFolderPath as NSString).expandingTildeInPath, isDirectory: true)
+        var target = defaultWorkFolderURL()
+        var replacedForbidden = false
+        if let saved, !isForbiddenWorkFolder(saved) {
+            target = saved
+        } else if saved != nil {
+            replacedForbidden = true
         }
-        chooseWorkFolder()
-        guard !workFolderPath.isEmpty else { return nil }
-        return URL(fileURLWithPath: workFolderPath)
+        if isForbiddenWorkFolder(target) {
+            errorMessage = "不能把副本放进桌面的 motion-tuner。那是这个 App 的代码目录。"
+            return nil
+        }
+        do {
+            try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        } catch {
+            errorMessage = "无法创建存放文件夹：\(error.localizedDescription)"
+            return nil
+        }
+        rememberWorkFolder(target)
+        if replacedForbidden {
+            errorMessage = "桌面的 motion-tuner 是这个 App 的代码目录，不能存放副本。已改用桌面的「动效调参」。"
+        }
+        return target
+    }
+
+    private func rememberWorkFolder(_ url: URL) {
+        let path = url.standardizedFileURL.path
+        guard workFolderPath != path else { return }
+        workFolderPath = path
+        UserDefaults.standard.set(path, forKey: workFolderDefaultsKey)
+    }
+
+    private func defaultWorkFolderURL() -> URL {
+        desktopDirectory().appendingPathComponent("动效调参", isDirectory: true)
+    }
+
+    private func forbiddenCheckoutURL() -> URL {
+        desktopDirectory().appendingPathComponent("motion-tuner", isDirectory: true)
+    }
+
+    private func desktopDirectory() -> URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop", isDirectory: true)
+    }
+
+    private func isForbiddenWorkFolder(_ url: URL) -> Bool {
+        let forbidden = standardizedDirectoryPath(forbiddenCheckoutURL())
+        let candidate = standardizedDirectoryPath(url)
+        return candidate == forbidden || candidate.hasPrefix(forbidden + "/")
+    }
+
+    private func standardizedDirectoryPath(_ url: URL) -> String {
+        url.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    private func beginBusy() {
+        busyCount += 1
+        isBusy = true
+    }
+
+    private func endBusy() {
+        busyCount = max(0, busyCount - 1)
+        isBusy = busyCount > 0
     }
 
     private func mutate(_ body: (inout OpenDocument) -> Void) {
@@ -248,6 +356,7 @@ final class AppModel: ObservableObject {
             var doc = try makeDocument(files: files, accessRoot: accessRoot, name: displayName(for: files), motionVersion: "", engine: engine)
             try overlaySidecar(into: &doc)
             adopt(doc)
+            selectedListID = nil
             status = "已打开 \(doc.name)。"
         } catch {
             errorMessage = "打开失败：\(error.localizedDescription)"
@@ -264,6 +373,139 @@ final class AppModel: ObservableObject {
             let name = url.deletingPathExtension().lastPathComponent
             return name == stem || name.hasPrefix(stem + "-") || name.hasPrefix(stem)
         }
+    }
+
+    private func openCatalogItem(_ item: CatalogItem, forceDownload: Bool) async {
+        guard let engine else { return }
+        if !forceDownload {
+            if openingListID == item.listID { return }
+            if document?.catalogListID == item.listID {
+                openGeneration += 1
+                openingListID = nil
+                return
+            }
+        }
+        openingListID = item.listID
+        openGeneration += 1
+        let generation = openGeneration
+        var startedBusy = false
+        defer {
+            if startedBusy { endBusy() }
+            if openGeneration == generation, openingListID == item.listID {
+                openingListID = nil
+            }
+        }
+        guard let root = ensureWorkFolder() else { return }
+        if !forceDownload {
+            do {
+                if var local = try openLocal(item, engine: engine, workRoot: root) {
+                    guard openGeneration == generation else { return }
+                    local.catalogListID = item.listID
+                    try overlaySidecar(into: &local)
+                    adopt(local)
+                    status = "已打开 \(item.name)。改数字会刷新预览，存储才写回源文件。"
+                    return
+                }
+            } catch {
+                guard openGeneration == generation else { return }
+                errorMessage = "打开本地副本失败：\(error.localizedDescription)"
+                return
+            }
+        }
+        beginBusy()
+        startedBusy = true
+        status = "正在拉取 \(item.name)…"
+        do {
+            var doc = try await download(item, engine: engine, workRoot: root)
+            guard openGeneration == generation else { return }
+            doc.catalogListID = item.listID
+            try overlaySidecar(into: &doc)
+            adopt(doc)
+            status = "已拉取 \(item.name)。改数字会刷新预览，存储才写回源文件。"
+        } catch {
+            guard openGeneration == generation else { return }
+            errorMessage = "拉取失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func openLocal(_ item: CatalogItem, engine: TunerEngine, workRoot: URL) throws -> OpenDocument? {
+        switch item.group {
+        case "motion":
+            return try openLocalMotion(item, engine: engine, workRoot: workRoot)
+        case "web-v1":
+            return try openLocalWebComponent(item, engine: engine, workRoot: workRoot)
+        default:
+            return try openLocalRelease(item, engine: engine, workRoot: workRoot)
+        }
+    }
+
+    private func openLocalMotion(_ item: CatalogItem, engine: TunerEngine, workRoot: URL) throws -> OpenDocument? {
+        let folder = workRoot.appendingPathComponent("motion", isDirectory: true).appendingPathComponent(item.id, isDirectory: true)
+        let fileURL = folder.appendingPathComponent("index.html")
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
+        let html = try String(contentsOf: fileURL, encoding: .utf8)
+        let files = [StoredFile(relativePath: "index.html", role: "html", text: html, data: nil, url: fileURL)]
+        return try makeDocument(files: files, accessRoot: folder, name: item.name, motionVersion: "motion", engine: engine, controls: item.controls, identity: item.id)
+    }
+
+    private func openLocalWebComponent(_ item: CatalogItem, engine: TunerEngine, workRoot: URL) throws -> OpenDocument? {
+        guard let script = item.files.first else { return nil }
+        let folder = workRoot.appendingPathComponent(item.group, isDirectory: true).appendingPathComponent(item.id, isDirectory: true)
+        let scriptName = (script.path as NSString).lastPathComponent
+        let scriptURL = folder.appendingPathComponent(scriptName)
+        guard FileManager.default.fileExists(atPath: scriptURL.path) else { return nil }
+        let data = try Data(contentsOf: scriptURL)
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw TunerError.message("组件脚本不是 UTF-8。")
+        }
+        let exports = try engine.componentExports(text)
+        let previewURL = folder.appendingPathComponent("preview.html")
+        let preview: String
+        if FileManager.default.fileExists(atPath: previewURL.path),
+           let existing = try? String(contentsOf: previewURL, encoding: .utf8),
+           !existing.isEmpty {
+            preview = existing
+        } else {
+            preview = try engine.webPreview(WebPreviewRequest(
+                id: item.id,
+                name: item.name,
+                scriptFile: scriptName,
+                defineExport: exports.defineExport,
+                markupExport: exports.markupExport,
+                cssExport: exports.cssExport
+            ))
+            try preview.write(to: previewURL, atomically: true, encoding: .utf8)
+        }
+        let files = [
+            StoredFile(relativePath: scriptName, role: "script", text: text, data: nil, url: scriptURL),
+            StoredFile(relativePath: "preview.html", role: "preview-shell", text: preview, data: nil, url: previewURL),
+        ]
+        var doc = try makeDocument(files: files, accessRoot: folder, name: item.name, motionVersion: item.motionVersion, engine: engine, controls: item.controls, catalogDuration: item.catalogDuration, identity: item.id)
+        doc.componentTag = exports.tag
+        return doc
+    }
+
+    private func openLocalRelease(_ item: CatalogItem, engine: TunerEngine, workRoot: URL) throws -> OpenDocument? {
+        guard !item.files.isEmpty else { return nil }
+        let groupRoot = workRoot.appendingPathComponent(item.group, isDirectory: true)
+        let listed = item.files.map { stripQuery($0.path) }
+        let ready = listed.allSatisfy { relative in
+            FileManager.default.fileExists(atPath: appendingRelative(relative, to: groupRoot).path)
+        }
+        guard ready else { return nil }
+        var files: [StoredFile] = []
+        var seen = Set<String>()
+        for remote in item.files {
+            let relative = stripQuery(remote.path)
+            if seen.contains(relative) { continue }
+            let url = appendingRelative(relative, to: groupRoot)
+            let data = try Data(contentsOf: url)
+            seen.insert(relative)
+            files.append(storedFile(relative: relative, role: roleFor(relative, suggested: remote.role), data: data, url: url))
+        }
+        try absorbReferences(into: &files, accessRoot: groupRoot, engine: engine, seen: &seen)
+        guard !files.isEmpty else { return nil }
+        return try makeDocument(files: files, accessRoot: groupRoot, name: item.name, motionVersion: item.motionVersion, engine: engine, controls: item.controls, catalogDuration: item.catalogDuration, identity: item.id)
     }
 
     private func download(_ item: CatalogItem, engine: TunerEngine, workRoot: URL) async throws -> OpenDocument {
@@ -416,7 +658,8 @@ final class AppModel: ObservableObject {
             previewRoot: nil,
             previewURL: nil,
             previewScript: "",
-            previewToken: 0
+            previewToken: 0,
+            catalogListID: nil
         )
     }
 
