@@ -1,8 +1,8 @@
 # 动效调参
 
-给添荣 包用的 macOS 桌面工具。用来打开或拉取现有的 Web / Motion HTML 交付，改少数精确参数，看嵌入预览，再把原来的 HTML / JS 写回去，并在旁边放下 `params.json`。
+Almond_bao 的 macOS 编辑器，用来打开或拉取动效库里已有的 Web / Motion HTML 交付，微调参数并预览，再把原来的 HTML / JS 写回，同时在旁边生成 `params.json`。
 
-这不是网页，也不会改 [loci-motion-preview](https://github.com/A1m0nd-bao/loci-motion-preview)。那个仓库和站点只作为只读来源。
+目前仅支持 macOS。不会改 [loci-motion-preview](https://github.com/A1m0nd-bao/loci-motion-preview)，那个仓库和站点只作为只读来源。
 
 ## 打开和构建
 
