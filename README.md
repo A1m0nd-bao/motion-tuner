@@ -1,3 +1,64 @@
-# New repo
+# 动效调参
 
-This repo was created by a Cursor cloud agent.
+给添荣 包用的 macOS 桌面工具。用来打开或拉取现有的 Web / Motion HTML 交付，改少数精确参数，看嵌入预览，再把原来的 HTML / JS 写回去，并在旁边放下 `params.json`。
+
+这不是网页，也不会改 [loci-motion-preview](https://github.com/A1m0nd-bao/loci-motion-preview)。那个仓库和站点只作为只读来源。
+
+## 打开和构建
+
+需要 macOS 14 和 Xcode 15 或更新版本。
+
+1. 用 Xcode 打开 `MotionTuner.xcodeproj`。
+2. 选中 MotionTuner scheme，目标选 My Mac。
+3. 按 Run。
+
+工程默认用 Ad-hoc 签名（Sign to Run Locally），不需要开发者团队也能在本机跑。如果签名报错，在 target 的 Signing & Capabilities 里把 Team 选成你的 Apple ID，或把 Signing Certificate 设成 Sign to Run Locally。
+
+命令行：
+
+```bash
+xcodebuild -project MotionTuner.xcodeproj -scheme MotionTuner -destination 'platform=macOS' build
+```
+
+产物是 `MotionTuner.app`，显示名称是「动效调参」。
+
+参数规则放在 `Core/TunerCore.js`，Xcode 会把它拷进 App。本机也可以不打开 Xcode，先跑规则测试：
+
+```bash
+node tools/test-core.mjs
+```
+
+有一份站点样本时，测试会多跑 Web v1 / v2 / v3 和 Motion 的真实文件。没有样本时，只跑内联规则。
+
+## 怎么用
+
+窗口左侧是四组目录，和站点上的窗口分开，不会并成一个列表：
+
+- Web v1：`web-components/catalog.js`，并用 `releases/v1/release.json` 核对组件名单
+- Web v2：`releases/v2/release.json`
+- Web v3：`releases/v3/release.json`
+- Motion 示例：`motion/catalog.js`
+
+根目录的 `manifest.json` 不读。那是 Lottie、视频和 GIF。
+
+点「刷新目录」会重新请求已发布站点 `https://a1m0nd-bao.github.io/loci-motion-preview/`，不使用包在 App 里的旧快照。选中一条后点「拉取并打开」。文件存到你选的文件夹，按组分开。预览需要的同目录脚本、图片和 `../vendor` 会一起下载；vendor 原样保存，不拆包、不改写。
+
+也可以用「文件 → 打开 HTML…」。如果旁边有名称对应的脚本（例如 `plus-arrow.html` 和 `plus-arrow-toggle.js`），会当成同一个条目。
+
+改一个数之后，中间的预览会更新。自定义元素走 `setAttribute`，CSS 变量写到预览根上，顶层常量会重写一份临时页面再加载。存储或存储为才写磁盘：原来的 HTML / JS，外加同目录的 `params.json`。不会上传回站点。
+
+预览页面里的 Motion 运行时从 jsDelivr 加载，本机需要能访问外网。已经随条目下载的 `vendor` 脚本则在本地打开，不会改写。
+
+## 第一版不做什么
+
+- 不编辑 Lottie、dotLottie、After Effects。HTML 里如果嵌了 lottie-web，会标「含 Lottie，本轮不调」。
+- 不改 `duration * 0.7`、`times` 数组、CSS 关键帧百分比。这些只出现在备注里。
+- 不改路径 `d` 和形变端点。
+- 不把结果导出成 React 组件。导出的还是原来的 HTML 和/或 JS，加上 `params.json`。
+- 不是完整的时间线或曲线工作室。缓动只提供四个数（cubic-bezier 或 Motion ease 数组）和一条小曲线。
+- 时长单位不混用。`3900` 毫秒、`2.60` 秒、CSS 的 `5.6s` 各自标注。
+- Motion 弹簧是 `bounce` + `duration`。ticket-tear 那种自定义弹簧是 `stiffness` / `damping` / `mass`。两套控件分开。
+- `relic-journey` 是 iframe / srcdoc 外壳，只打开预览，不改写内部文档。
+- 扫到的 `duration: 0.56` 或 `cubic-bezier(...)` 先放在「未确认字面量」。勾选之后才会写回。
+
+`params.json` 里每个参数有 `key`、`label`、`value`、`unit`、`type`、`min`、`max`、`step`、`role`、`source`、`notes`。`role` 是 `attribute`、`css-var`、`const`、`literal-candidate`。`unit` 是 `s`、`ms`、`s-css`、`cubic-bezier`、`unitless`。

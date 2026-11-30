@@ -1,0 +1,94 @@
+import SwiftUI
+
+struct LibraryView: View {
+    @EnvironmentObject private var model: AppModel
+    @State private var query = ""
+
+    var body: some View {
+        VStack(spacing: 0) {
+            List(selection: $model.selectedListID) {
+                if let document = model.document {
+                    Section("当前") {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(document.name)
+                            Text(document.dirty ? "已修改" : "已打开")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+                ForEach(model.groups) { group in
+                    Section(group.title) {
+                        let items = filtered(group.items)
+                        if items.isEmpty {
+                            Text("没有匹配的条目")
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(items, id: \.listID) { item in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.name)
+                                        .lineLimit(2)
+                                    HStack(spacing: 6) {
+                                        if !item.category.isEmpty {
+                                            Text(item.category)
+                                        }
+                                        if let size = item.size, !size.isEmpty {
+                                            Text(size)
+                                        }
+                                    }
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    if let hint = item.readOnlyHint, !hint.isEmpty {
+                                        Text(hint)
+                                            .font(.caption)
+                                            .foregroundStyle(.orange)
+                                    }
+                                }
+                                .tag(item.listID)
+                                .padding(.vertical, 3)
+                                .contextMenu {
+                                    Button("拉取并打开") { Task { await model.pull(item) } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .listStyle(.sidebar)
+            .searchable(text: $query, prompt: "搜索名称或分类")
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(model.catalogDetail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("刷新目录") { Task { await model.refreshCatalogs() } }
+                    Button("拉取并打开") { model.pullSelected() }
+                        .disabled(model.selectedItem == nil)
+                }
+                if !model.workFolderPath.isEmpty {
+                    Text(model.workFolderPath)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(2)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .navigationTitle("条目")
+    }
+
+    private func filtered(_ items: [CatalogItem]) -> [CatalogItem] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return items }
+        return items.filter { item in
+            item.name.localizedCaseInsensitiveContains(needle)
+                || item.id.localizedCaseInsensitiveContains(needle)
+                || item.category.localizedCaseInsensitiveContains(needle)
+        }
+    }
+}
