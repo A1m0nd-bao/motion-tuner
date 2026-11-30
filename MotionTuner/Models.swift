@@ -52,6 +52,7 @@ struct MotionParam: Codable, Equatable, Identifiable {
     var step: Double?
     var role: String
     var group: String?
+    var section: String?
     var source: String
     var notes: String
     var confirmed: Bool
@@ -69,6 +70,7 @@ struct MotionParam: Codable, Equatable, Identifiable {
         case "percent": return "%"
         case "ratio": return "比例"
         case "px": return "像素"
+        case "deg": return "度"
         case "unitless": return "无单位"
         default: return unit
         }
@@ -83,6 +85,7 @@ struct MotionParam: Codable, Equatable, Identifiable {
         case "timing": return "时间"
         case "easing": return "缓动"
         case "segment": return "分段"
+        case "transform": return "关键帧"
         case "literal-candidate": return "未定位"
         default: return role
         }
@@ -164,6 +167,12 @@ struct MotionLayer: Codable, Equatable, Identifiable {
     }
 }
 
+struct Coverage: Codable, Equatable {
+    var level: String
+    var title: String
+    var detail: String
+}
+
 struct Analysis: Codable, Equatable {
     var id: String
     var name: String
@@ -179,6 +188,7 @@ struct Analysis: Codable, Equatable {
     var notices: [String]
     var params: [MotionParam]
     var layers: [MotionLayer]
+    var coverage: Coverage
 }
 
 struct CatalogControl: Codable, Equatable {

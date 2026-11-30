@@ -590,10 +590,14 @@
       const name = match[1];
       const quoted = match[3];
       const numeric = match[4];
+      const around = file.text.slice(Math.max(0, match.index - 260), match.index + 120);
+      const shape = /^(local|contour|presence)$/.test(name) || (name === "strength" && /smoothedLevel/.test(around));
       const tunable = /^(DUR|DURATION|EASING|SPEED|BOUNCE|INTERVAL|STIFFNESS|DAMPING|MASS|OMEGA)$/i.test(name)
         || /_MS$/i.test(name) || /Ms$/.test(name)
-        || /duration/i.test(name) || /easing/i.test(name) || /^baseDuration/i.test(name);
+        || /duration/i.test(name) || /easing/i.test(name) || /^baseDuration/i.test(name)
+        || shape;
       if (!tunable) continue;
+      if (shape && !/noise|voice|level|contour|height|smoothed/.test(around)) continue;
       if (/^omega$/i.test(name)) {
         const around = file.text.slice(Math.max(0, match.index - 240), match.index + 240);
         if (!/velocity|requestAnimationFrame|decay/.test(around)) continue;
@@ -624,7 +628,7 @@
       const raw = numeric;
       const start = match.index + match[0].length - raw.length;
       const value = parseNumber(raw);
-      const unit = constUnit(name, value);
+      const unit = shape ? "unitless" : constUnit(name, value);
       const spring = /^(STIFFNESS|DAMPING|MASS)$/i.test(name) ? "custom" : (name.toLowerCase() === "bounce" ? "motion" : null);
       pushNumberParam(params, [], {
         key: name,
@@ -749,9 +753,11 @@
         source: spec.source || "",
         notes: spec.notes || "",
         confirmed: spec.confirmed !== false,
+        section: spec.section || "",
       });
       params.push(param);
     }
+    if (spec.section && !param.section) param.section = spec.section;
     addBinding(param, spec.binding);
     if (spec.source) {
       const bits = new Set(param.source ? param.source.split("；") : []);
@@ -902,7 +908,7 @@
 
   function meaningfulTarget(name) {
     if (!name) return "";
-    if (/^(frames|frame|selector|node|el|element|target|e|t|n|s|i|a)$/i.test(name)) return "";
+    if (/^(frames|frame|selector|node|el|element|target|e|t|n|s|i|a|this|root|column|self|window|document|event)$/i.test(name)) return "";
     return name;
   }
 
@@ -968,12 +974,35 @@
     return last[1];
   }
 
+  function nearbyItemLabel(text, index) {
+    let depth = 0;
+    for (let i = index; i >= Math.max(0, index - 400); i -= 1) {
+      if (text[i] === "}") depth += 1;
+      else if (text[i] === "{") {
+        if (depth === 0) {
+          const label = /label\s*:\s*["']([^"']{1,16})["']/.exec(text.slice(i, index));
+          return label ? label[1] : "";
+        }
+        depth -= 1;
+      }
+    }
+    return "";
+  }
+
   function describeJsTiming(text, index, kind, value, unit) {
     const before = text.slice(Math.max(0, index - 750), index);
     const qty = formatQty(value, unit);
     const noun = kind === "delay" ? "延迟" : kind === "stagger" ? "交错" : "时长";
     if (kind === "duration" && /\bripple\b/.test(before.slice(-700))) {
       return { confident: true, label: "涟漪时长 " + qty, slug: "ripple" };
+    }
+    const itemLabel = nearbyItemLabel(text, index);
+    if (itemLabel && (kind === "duration" || kind === "delay")) {
+      const noun = kind === "delay" ? "延迟" : "时长";
+      return { confident: true, label: itemLabel + " " + noun + " " + qty, slug: "item:" + itemLabel + ":" + kind };
+    }
+    if (kind === "duration" && /!\s*this\.active/.test(before.slice(-320))) {
+      return { confident: true, label: "收起时长 " + qty, slug: "rest" };
     }
     const fade = fadeName(before);
     if (fade && kind === "duration") return { confident: true, label: fade + "时长 " + qty, slug: fade };
@@ -986,6 +1015,19 @@
     const before = text.slice(Math.max(0, index - 900), index);
     const arrayName = enclosingArrayName(text, index);
     const offset = objectOffset(text, index);
+    const assigned = /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*\[?\s*$/.exec(before.slice(-60));
+    if (assigned) {
+      const name = assigned[1];
+      if (name === "fillCurve") return { confident: true, label: "填白曲线", slug: "fillCurve" };
+      if (name === "smoothCurve") return { confident: true, label: "平滑曲线", slug: "smoothCurve" };
+      if (name === "ease") return { confident: true, label: "回弹缓动", slug: "const-ease" };
+      if (/curve|ease/i.test(name)) return { confident: true, label: name + " 曲线", slug: "curve:" + name };
+    }
+    if (arrayName === "fillCurve") return { confident: true, label: "填白曲线", slug: "fillCurve" };
+    if (arrayName === "smoothCurve") return { confident: true, label: "平滑曲线", slug: "smoothCurve" };
+    if (/ease\s*:\s*$/.test(before.slice(-20)) && /!\s*this\.active/.test(before.slice(-320))) {
+      return { confident: true, label: "收起缓动", slug: "rest-ease" };
+    }
     const side = sideTitle(arrayName, text, itemName);
     if (side) {
       const off = offset ? " · offset " + prettyRaw(offset) : "";
@@ -1089,6 +1131,8 @@
           });
         }
         for (const item of percents) stops.push(item);
+        const where = selector.replace(/\s+/g, " ").trim() || "关键帧";
+        scanKeyframeVisuals(text, block.bodyStart, block.bodyEnd, kf.name, where, file, params);
         cursor = block.end;
       }
       const ordered = stops.map((item, order) => ({ ...item, order }));
@@ -1330,7 +1374,8 @@
     while ((match = tupleRe.exec(text))) {
       if (hidden(file, match.index) || taken(params, file.name, match.index) || inComment(text, match.index) || skipMinified(text, match.index)) continue;
       const around = text.slice(Math.max(0, match.index - 80), match.index);
-      if (!/ease/i.test(around) || /times\s*:\s*$/.test(around)) continue;
+      const assigned = /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*$/.exec(around.slice(-40));
+      if ((!/ease/i.test(around) && !(assigned && /ease|curve/i.test(assigned[1]))) || /times\s*:\s*$/.test(around)) continue;
       const nums = match.slice(1, 5).map(Number);
       const described = describeEase(text, match.index, itemName);
       if (!described.confident && inMarkupProse(text, match.index)) continue;
@@ -1369,7 +1414,7 @@
       if (!parts.length || parts.some((part) => !new RegExp("^\\s*" + NUM + "\\s*$").test(part))) continue;
       const before = text.slice(Math.max(0, match.index - 500), match.index);
       const target = meaningfulTarget(animateTarget(before));
-      const title = target ? targetTitle(target) : "分段";
+      const title = target ? targetTitle(target) : "关键帧";
       const values = [];
       let search = match.index + match[0].indexOf("[") + 1;
       parts.forEach((part) => {
@@ -1398,6 +1443,8 @@
         });
       });
     }
+    scanQuotedTransforms(file, params, itemName);
+    scanMotionArrays(file, params);
   }
 
   function skipMinified(text, index) {
@@ -1442,6 +1489,208 @@
     return "";
   }
 
+  function transformTitle(prop, axis) {
+    if (prop === "opacity") return "不透明度";
+    if (prop === "rotate") return "旋转";
+    if (prop === "scale" || prop === "scaleX" || prop === "scaleY") return axis ? "缩放 " + axis : "缩放";
+    return "位移 " + (axis || "x");
+  }
+
+  function pushTransform(params, file, spec) {
+    const word = spec.unit === "px" ? "像素" : spec.unit === "deg" ? "度" : spec.unit === "percent" ? "%" : "";
+    const shown = prettyRaw(spec.raw) + (word ? " " + word : "");
+    addUnderstood(params, {
+      key: "xf:" + spec.section + ":" + spec.where + ":" + spec.prop + ":" + (spec.axis || "") + ":" + spec.index,
+      label: spec.section + " · " + spec.where + " · " + transformTitle(spec.prop, spec.axis) + " " + shown,
+      value: spec.value,
+      unit: spec.unit || "unitless",
+      role: "transform",
+      group: "transform",
+      section: spec.section,
+      step: String(spec.raw).includes(".") ? 0.01 : 1,
+      source: spec.source,
+      notes: "按源码原来的单位写回。",
+      binding: spec.binding,
+    });
+  }
+
+  function scanTransformValue(text, valueStart, valueEnd, section, where, source, file, params) {
+    const value = text.slice(valueStart, valueEnd);
+    const re = /(translateX|translateY|translate|scaleX|scaleY|scale|rotate)\(/g;
+    let match;
+    let count = 0;
+    while ((match = re.exec(value))) {
+      const open = match.index + match[0].length;
+      let depth = 1;
+      let end = open;
+      while (end < value.length && depth) {
+        if (value[end] === "(") depth += 1;
+        else if (value[end] === ")") depth -= 1;
+        end += 1;
+      }
+      const args = value.slice(open, Math.max(open, end - 1));
+      const pieces = args.split(",").flatMap((part) => part.trim().split(/\s+/)).filter(Boolean);
+      let cursor = open;
+      pieces.forEach((token, index) => {
+        const num = /^(-?(?:\d+\.\d+|\.\d+|\d+))(px|deg|%)?$/.exec(token);
+        const rel = value.indexOf(token, cursor);
+        if (rel >= 0) cursor = rel + token.length;
+        if (!num || rel < 0) return;
+        const raw = num[1];
+        const start = valueStart + rel + token.indexOf(raw);
+        if (taken(params, file.name, start) || hidden(file, start)) return;
+        const fn = match[1];
+        let axis = "";
+        if (fn === "translate" || (fn === "scale" && pieces.length > 1)) axis = index === 0 ? "x" : "y";
+        if (fn === "translateX" || fn === "scaleX") axis = "x";
+        if (fn === "translateY" || fn === "scaleY") axis = "y";
+        let unit = "unitless";
+        if (num[2] === "px") unit = "px";
+        else if (num[2] === "%" ) unit = "percent";
+        else if (num[2] === "deg" || fn === "rotate") unit = "deg";
+        count += 1;
+        pushTransform(params, file, {
+          section, where, prop: fn, axis, raw, value: Number(raw), unit, index: count, source,
+          binding: { file: file.name, start, end: start + raw.length, original: raw, kind: "number" },
+        });
+      });
+    }
+  }
+
+  function scanKeyframeVisuals(text, bodyStart, bodyEnd, section, where, file, params) {
+    const body = text.slice(bodyStart, bodyEnd);
+    const source = basename(file.name) + " · " + section;
+    const transformRe = /transform\s*:\s*/g;
+    let match;
+    while ((match = transformRe.exec(body))) {
+      const valueStart = bodyStart + match.index + match[0].length;
+      let end = valueStart;
+      let depth = 0;
+      let quote = "";
+      while (end < bodyEnd) {
+        const c = text[end];
+        if (quote) {
+          if (c === quote) quote = "";
+          end += 1;
+          continue;
+        }
+        if (c === "'" || c === "\"") { quote = c; end += 1; continue; }
+        if (c === "(") depth += 1;
+        else if (c === ")") depth = Math.max(0, depth - 1);
+        else if ((c === ";" || c === "}") && depth === 0) break;
+        end += 1;
+      }
+      scanTransformValue(text, valueStart, end, section, where, source, file, params);
+    }
+    const opacityRe = /(?:^|[{;\s])opacity\s*:\s*(-?(?:\d+\.\d+|\.\d+|\d+))/g;
+    while ((match = opacityRe.exec(body))) {
+      const raw = match[1];
+      const start = bodyStart + match.index + match[0].length - raw.length;
+      if (taken(params, file.name, start)) continue;
+      pushTransform(params, file, {
+        section, where, prop: "opacity", axis: "", raw, value: Number(raw), unit: "unitless", index: start, source,
+        binding: { file: file.name, start, end: start + raw.length, original: raw, kind: "number" },
+      });
+    }
+  }
+
+  function scanQuotedTransforms(file, params, itemName) {
+    const text = file.text;
+    const ranges = [];
+    eachKeyframe(text, (kf) => { if (!hidden(file, kf.start)) ranges.push([kf.start, kf.end]); });
+    const re = /transform\s*:\s*(['"])([\s\S]*?)\1/g;
+    let match;
+    while ((match = re.exec(text))) {
+      if (hidden(file, match.index) || inComment(text, match.index) || inRanges(match.index, ranges) || skipMinified(text, match.index)) continue;
+      const valueStart = match.index + match[0].indexOf(match[2]);
+      const arrayName = enclosingArrayName(text, match.index);
+      const offset = objectOffset(text, match.index);
+      const side = sideTitle(arrayName, text, itemName);
+      const section = side || (arrayName && !/^(ease|transform)$/i.test(arrayName) ? arrayName : "关键帧");
+      const where = offset ? "offset " + prettyRaw(offset) : "关键帧";
+      scanTransformValue(text, valueStart, valueStart + match[2].length, section, where, basename(file.name) + " · " + section, file, params);
+    }
+  }
+
+  function scanMotionArrays(file, params) {
+    const text = file.text;
+    const re = /\[\s*((?:null|undefined|-?(?:\d+\.\d+|\.\d+|\d+))\s*(?:,\s*(?:null|undefined|-?(?:\d+\.\d+|\.\d+|\d+))\s*)+)\]/g;
+    let match;
+    while ((match = re.exec(text))) {
+      if (hidden(file, match.index) || inComment(text, match.index) || skipMinified(text, match.index)) continue;
+      const before = text.slice(Math.max(0, match.index - 120), match.index);
+      if (/ease\s*:\s*$/.test(before) || /times\s*:\s*$/.test(before) || /=\s*$/.test(before)) continue;
+      const propMatch = /\b(scaleX|scaleY|scale|rotate|opacity|x|y)\b(?![\w$])[^[\n]{0,80}$/.exec(before);
+      if (!propMatch) continue;
+      if (!/animate\(/.test(text.slice(Math.max(0, match.index - 700), match.index))) continue;
+      const parts = match[1].split(",");
+      const target = meaningfulTarget(animateTarget(text.slice(Math.max(0, match.index - 500), match.index)));
+      const section = target ? targetTitle(target) : "关键帧";
+      const prop = propMatch[1];
+      let search = match.index + match[0].indexOf(parts[0].trim());
+      let seen = 0;
+      parts.forEach((part, index) => {
+        const token = part.trim();
+        const at = text.indexOf(token, search);
+        if (at >= 0) search = at + token.length;
+        if (token === "null" || token === "undefined" || at < 0) return;
+        if (taken(params, file.name, at)) return;
+        seen += 1;
+        pushTransform(params, file, {
+          section,
+          where: "第" + (index + 1) + "点",
+          prop,
+          axis: prop === "x" ? "x" : prop === "y" ? "y" : "",
+          raw: token,
+          value: Number(token),
+          unit: prop === "rotate" ? "deg" : "unitless",
+          index: seen,
+          source: basename(file.name) + " · " + section + " " + prop,
+          binding: { file: file.name, start: at, end: at + token.length, original: token, kind: "number" },
+        });
+      });
+    }
+  }
+
+  function isChromeLayer(el) {
+    const tokens = [el.id, ...el.classes].filter(Boolean);
+    if (!tokens.length) return el.tag === "p" || el.tag === "h1" || el.tag === "h2";
+    const artwork = tokens.some((token) => /scene|icon|arrow|hand|gem|guide|art|plane|button|path|svg|image/i.test(token));
+    const demo = tokens.some((token) => /^selection-demo/.test(token) || /^bottom-bar-(?:demo|hint|caption|state|stage)$/.test(token) || /-(?:hint|caption|zoom|original|state)$/.test(token));
+    if (demo && !artwork && el.tag !== "img" && el.tag !== "image" && el.tag !== "svg" && el.tag !== "path") return true;
+    const shell = /^(?:hint|hints|caption|note|notes|zoom|original|originals|toolbar|heading|brand|steps|timing|controls|actions|pause|intro|sample|reference|large|actual|speech|release-downloads|stage|label|viewport|description)$/;
+    if (tokens.every((token) => shell.test(token)) && el.tag !== "img" && el.tag !== "image" && el.tag !== "svg" && el.tag !== "path" && el.tag !== "g") return true;
+    return false;
+  }
+
+  function sectionFromLabel(label, param) {
+    if (param.section) return param.section;
+    if (param.role === "attribute" || param.role === "css-var" || param.role === "const") return "整体";
+    const text = String(label || "").split(" · ")[0];
+    if (/总时长|弹簧频率|局部起伏|轮廓混合|存在感|力度混合|播放速度/.test(text)) return "整体";
+    const stem = text.replace(/\s*(缓动|曲线|时长|动画延迟|过渡|分段时间点).*$/, "").trim();
+    return stem || "整体";
+  }
+
+  function buildCoverage(readOnly, readOnlyReason, params, engines, text) {
+    if (readOnly) {
+      return { level: "unsupported", title: "暂不支持", detail: readOnlyReason || "这一页只预览，不改内部文档。" };
+    }
+    const confirmed = params.filter((param) => param.confirmed && param.role !== "literal-candidate");
+    const rich = confirmed.filter((param) => param.group === "duration" || param.group === "delay" || param.group === "easing" || param.group === "segment" || param.group === "transform" || param.type === "easing" || param.spring).length;
+    if (!confirmed.length) {
+      return { level: "unsupported", title: "暂不支持", detail: "没有找到能写回的时长、缓动或关键帧数值。压缩脚本、路径表和 data URI 不会拆开。" };
+    }
+    const packed = engines.includes("raf") && !confirmed.some((param) => param.group === "transform" || param.unit === "percent");
+    if (packed && rich < 10) {
+      return { level: "limited", title: "仅限制可改", detail: "这页主要是逐帧计算。下面只列出能对上名字的常量或清楚的属性，不拆路径表和 data URI。" };
+    }
+    if (/setAttribute\(\s*["']duration["']/.test(text) && !confirmed.some((param) => param.group === "transform")) {
+      return { level: "limited", title: "仅限制可改", detail: "这里能改播放速度和每个图标自己的时长。图标内部的形变在各自的组件里。" };
+    }
+    return { level: "ready", title: "", detail: "" };
+  }
+
   function polishLabels(params, text) {
     const popup = /弹窗|openPopup|closePopup|\bpopup\b/i.test(text);
     for (const param of params) {
@@ -1472,17 +1721,34 @@
         param.label = "时长 " + formatQty(param.value, param.unit);
         param.group = "duration";
       }
-    }
-    const easeCounts = new Map();
-    for (const param of params) {
-      if (param.type !== "easing" || !param.confirmed) continue;
-      easeCounts.set(param.label, (easeCounts.get(param.label) || 0) + 1);
-    }
-    for (const param of params) {
-      if (param.type === "easing" && param.confirmed && easeCounts.get(param.label) > 1 && Array.isArray(param.value)) {
-        param.label += " · " + param.value.map((value) => trimNum(value)).join(", ");
+      if (param.role === "attribute" && param.label === param.key && param.key === "speed") {
+        param.label = "播放速度 " + formatQty(param.value, param.unit);
+      }
+      if (param.role === "attribute" && param.label === param.key && param.key === "strength") {
+        param.label = "强度 " + formatQty(param.value, param.unit);
+      }
+      if (param.role === "const" && param.key === "local") param.label = "局部起伏 " + formatQty(param.value, param.unit);
+      if (param.role === "const" && param.key === "contour") param.label = "轮廓混合 " + formatQty(param.value, param.unit);
+      if (param.role === "const" && param.key === "presence") param.label = "存在感 " + formatQty(param.value, param.unit);
+      if (param.role === "const" && param.key === "strength" && param.group !== "other" && /smoothed|力度/.test(param.notes + param.source) === false && param.label === "strength") {
+        param.label = "力度混合 " + formatQty(param.value, param.unit);
+      }
+      if (param.role === "const" && param.key === "strength" && param.label === "strength") {
+        param.label = "力度混合 " + formatQty(param.value, param.unit);
       }
     }
+    const easeBuckets = new Map();
+    for (const param of params) {
+      if (param.type !== "easing" || !param.confirmed) continue;
+      const list = easeBuckets.get(param.label) || [];
+      list.push(param);
+      easeBuckets.set(param.label, list);
+    }
+    for (const list of easeBuckets.values()) {
+      if (list.length < 2) continue;
+      list.forEach((param, index) => { param.label += " · 第" + (index + 1) + "段"; });
+    }
+    for (const param of params) param.section = sectionFromLabel(param.label, param);
   }
 
   function isGeneratedId(id) {
@@ -1610,6 +1876,7 @@
       if (!isImage && !humanId && !humanClasses.length && !image) continue;
       const label = humanId ? id : (humanClasses.join(" ") || (isImage ? "图片" : tag));
       const selector = layerSelector(el);
+      if (isChromeLayer(el)) continue;
       layers.push({
         id: "",
         label,
@@ -1819,9 +2086,19 @@
     const params = [];
     const notices = [];
     let layers = [];
+    const seenBody = new Map();
+    const sources = [];
+    for (const file of scanned) {
+      if (file.role === "vendor") continue;
+      if (typeof file.text === "string" && seenBody.has(file.text)) {
+        notices.push(basename(file.name) + " 和 " + basename(seenBody.get(file.text)) + " 内容相同，参数和图层只列一份，存储时两边一起改。");
+        continue;
+      }
+      if (typeof file.text === "string") seenBody.set(file.text, file.name);
+      sources.push(file);
+    }
     if (!readOnlyShell) {
-      for (const file of scanned) {
-        if (file.role === "vendor") continue;
+      for (const file of sources) {
         attachIgnored(file);
         scanMotionValues(file, params, controls);
         scanAttributes(file, params, controls);
@@ -1848,18 +2125,14 @@
           }));
         }
       }
-      for (const file of scanned) {
-        if (file.role === "vendor") continue;
+      for (const file of sources) {
         if (!file.ignored) attachIgnored(file);
         scanStyleMotion(file, params);
         scanScriptMotion(file, params, payload.name || "");
       }
       polishLabels(params, joined);
       const found = [];
-      for (const file of scanned) {
-        if (file.role === "vendor") continue;
-        found.push(...discoverLayers(file));
-      }
+      for (const file of sources) found.push(...discoverLayers(file));
       const finished = finishLayers(found);
       layers = finished.layers;
       if (finished.truncated) notices.push("图层较多，只列出前 120 个。滤镜、渐变和自动生成的 id 没有列入。");
@@ -1873,9 +2146,11 @@
     }
     if (!engines.length && !params.some((param) => param.confirmed)) notices.push("没有识别出已知引擎。对不上上下文的字面量需要勾选后才写回。");
     else if (!params.some((param) => param.confirmed)) notices.push("引擎已识别，但没有能对上上下文的参数。未定位字面量需要勾选后才写回。");
-    if (engines.includes("raf") && !params.some((param) => param.confirmed && (param.group === "duration" || param.group === "easing" || /^omega$/i.test(param.key)))) {
+    if (engines.includes("raf") && !params.some((param) => param.confirmed && (param.group === "duration" || param.group === "easing" || param.group === "transform" || /^omega$/i.test(param.key)))) {
       notices.push("这是逐帧动画。没有找到可单独写回的时长或缓动；压缩脚本和 data URI 不拆。");
     }
+    const coverage = buildCoverage(readOnlyShell, readOnlyShell ? "这是 iframe / srcdoc 外壳。可以预览，本轮不改写内部文档，也不列出图层。" : "", params, engines, joined);
+    if (coverage.detail && coverage.level !== "unsupported") notices.push(coverage.detail);
     const primaryEngine = engines.find((item) => item !== "lottie" && item !== "raf") || engines[0] || "unrecognized";
     return {
       id: payload.id || basename((files[0] && files[0].name) || "item"),
@@ -1890,6 +2165,7 @@
       readOnlyReason: readOnlyShell ? "这是 iframe / srcdoc 外壳。可以预览，本轮不改写内部文档，也不列出图层。" : "",
       containsLottie: lottie,
       notices: collectNotices(joined, notices, params),
+      coverage,
       params,
       layers,
     };
@@ -1998,6 +2274,21 @@
       }
       output.push({ name: file.name, text, changed: text !== file.text });
     }
+    const originals = new Map((payload.files || []).filter((file) => typeof file.text === "string").map((file) => [file.text, []]));
+    for (const file of payload.files || []) {
+      if (typeof file.text === "string" && originals.has(file.text)) originals.get(file.text).push(file.name);
+    }
+    for (const names of originals.values()) {
+      if (names.length < 2) continue;
+      const edited = output.find((item) => names.includes(item.name) && item.changed);
+      if (!edited) continue;
+      for (const item of output) {
+        if (names.includes(item.name) && !item.changed) {
+          item.text = edited.text;
+          item.changed = true;
+        }
+      }
+    }
     return { files: output };
   }
 
@@ -2013,6 +2304,7 @@
       unitsNote: analysis.unitsNote,
       containsLottie: analysis.containsLottie,
       readOnly: analysis.readOnly,
+      coverage: analysis.coverage || { level: "ready", title: "", detail: "" },
       notices: analysis.notices,
       params: params.map((param) => ({
         key: param.key,
@@ -2025,6 +2317,7 @@
         step: param.step,
         role: param.role,
         group: param.group || "",
+        section: param.section || "",
         source: param.source,
         notes: param.notes,
         spring: param.spring,

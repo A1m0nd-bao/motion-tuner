@@ -416,7 +416,87 @@ if (live) {
   const cheersLive = TunerCore.analyzeItem({ id: "sipplay-cheers-popup", name: "碰杯", catalogDuration: 3.9, files: [{ name: "cheers.html", role: "html", text: read("cheers.html") }] });
   check("live popup label", cheersLive.params.some((item) => item.label === "弹窗总时长 3900 毫秒"));
   check("live left cup", cheersLive.params.some((item) => item.label === "左杯缓动 · offset 0.22" && item.confirmed));
+  check("live cup translate", cheersLive.params.some((item) => item.label === "左杯 · offset 0.22 · 位移 x 3 像素" && item.unit === "px"));
+  check("live ice status", ice.coverage && ice.coverage.level === "limited" && ice.coverage.title === "仅限制可改");
+  const paidTwice = TunerCore.analyzeItem({
+    id: "sipplay-paid-reward",
+    name: "付费",
+    files: [
+      { name: "paid-reward/index.html", role: "html", text: read("paid.html") },
+      { name: "paid-reward/paid-reward.html", role: "html", text: read("paid.html") },
+    ],
+  });
+  const paidOnce = TunerCore.analyzeItem({ id: "sipplay-paid-reward", name: "付费", files: [{ name: "paid.html", role: "html", text: read("paid.html") }] });
+  check("live paid deduped", paidTwice.layers.length === paidOnce.layers.length && paidTwice.params.length === paidOnce.params.length);
+  check("live paid no hint layer", !paidTwice.layers.some((layer) => layer.label === "hint"));
+  if (fs.existsSync(path.join(research, "plane.html"))) {
+    const plane = TunerCore.analyzeItem({ id: "sipplay-paper-plane", name: "纸飞机", files: [{ name: "plane.html", role: "html", text: read("plane.html") }] });
+    check("live plane scale", plane.params.some((item) => item.section === "plane-flight" && item.label.includes("缩放 0.94")));
+    check("live plane no caption", !plane.layers.some((layer) => /hint|caption|zoom/.test(layer.label)));
+  }
+  if (fs.existsSync(path.join(research, "voice.html"))) {
+    const voice = TunerCore.analyzeItem({ id: "sipplay-voice-input-wave", name: "语音", files: [{ name: "voice.html", role: "html", text: read("voice.html") }] });
+    check("live voice coeffs", voice.params.some((item) => item.label === "局部起伏 0.04" && item.unit === "unitless") && voice.coverage.level === "limited");
+  }
+  if (fs.existsSync(path.join(research, "bottom.js"))) {
+    const bottom = TunerCore.analyzeItem({ id: "sipplay-bottom-bar", name: "底栏", files: [{ name: "bottom.js", role: "script", text: read("bottom.js") }] });
+    check("live bottom icons", ["首页 时长 0.56 秒", "聊天 时长 0.64 秒", "添加 时长 0.46 秒", "用户 时长 0.64 秒"].every((label) => bottom.params.some((item) => item.label === label && item.confirmed)));
+    check("live bottom status", bottom.coverage.level === "limited");
+  }
 }
+
+console.log("groups, status, keyframe values");
+const motionPage = `<!doctype html><style>
+p.hint{color:#999}.selection-demo-zoom{transform:scale(4)}
+.scene{position:absolute;left:8px;top:9px}
+@keyframes nudge{0%{transform:translateX(0)}18%{transform:translateX(.55px);opacity:.4}100%{transform:translateX(0)}}
+@keyframes plane-flight{15%{transform:translate(-1.1px,1.1px) scale(.94);opacity:1}40%{transform:translate(18px,-18px) scale(.86);opacity:0}}
+</style><p class="hint">说明</p><div class="selection-demo-zoom"></div><div class="scene"></div>
+<img class="hand left" src=""><script>
+const leftFrames=[{offset:.22,transform:'translate(3px,-1px) rotate(1deg)'}];
+const items=[{label:"首页", duration:0.56},{label:"聊天", duration:0.64}];
+animate(this.house, { scale: [null, 0.97, 1] }, { times: [0, 0.5, 1] });
+animate(this.house, { y: [null, 1 + strength * 0.2, 0] });
+const fillCurve = [0.6, 0, 0.4, 1];
+</script>`;
+const grouped = TunerCore.analyzeItem({
+  id: "grouped",
+  name: "碰杯",
+  files: [
+    { name: "page.html", role: "html", text: motionPage },
+    { name: "copy.html", role: "html", text: motionPage },
+  ],
+});
+check("deduped layers", grouped.layers.length === TunerCore.analyzeItem({ id: "grouped", name: "碰杯", files: [{ name: "page.html", role: "html", text: motionPage }] }).layers.length);
+check("chrome dropped", !grouped.layers.some((layer) => /hint|zoom|selection-demo/.test(layer.label)) && grouped.layers.some((layer) => layer.selector === ".scene"));
+check("sections split", new Set(grouped.params.map((item) => item.section)).has("nudge") && new Set(grouped.params.map((item) => item.section)).has("plane-flight") && new Set(grouped.params.map((item) => item.section)).has("左杯"));
+check("no doubled wording", !grouped.params.some((item) => /分段 分段|0\.55, 0, 0\.85/.test(item.label)));
+check("icon durations", grouped.params.some((item) => item.label === "首页 时长 0.56 秒" && item.confirmed) && grouped.params.some((item) => item.label === "聊天 时长 0.64 秒"));
+check("fill curve", grouped.params.some((item) => item.label === "填白曲线" && item.confirmed));
+check("house scale literal", grouped.params.some((item) => item.label.includes("缩放 0.97") && item.section === "房屋"));
+check("ratio array skipped", !grouped.params.some((item) => item.value === 0.2 && item.group === "transform"));
+const nudgeX = grouped.params.find((item) => item.label === "nudge · 18% · 位移 x 0.55 像素");
+const cupX = grouped.params.find((item) => item.label === "左杯 · offset 0.22 · 位移 x 3 像素");
+const cupRot = grouped.params.find((item) => item.label === "左杯 · offset 0.22 · 旋转 1 度");
+const planeScale = grouped.params.find((item) => item.label.includes("plane-flight · 15%") && item.label.includes("缩放"));
+const planeOpacity = grouped.params.find((item) => item.label.includes("plane-flight · 40%") && item.label.includes("不透明度"));
+check("nudge x", nudgeX && nudgeX.unit === "px" && nudgeX.value === 0.55);
+check("cup rotate", cupRot && cupRot.unit === "deg" && cupRot.value === 1);
+check("plane opacity", planeOpacity && planeOpacity.value === 0);
+nudgeX.value = 1.25;
+cupX.value = 6;
+planeScale.value = 0.5;
+const both = TunerCore.applyEdits({ analysis: grouped, files: [{ name: "page.html", role: "html", text: motionPage }, { name: "copy.html", role: "html", text: motionPage }] });
+check("transform written", both.files.every((file) => file.text.includes("translateX(1.25px)") && file.text.includes("translate(6px,-1px)") && /scale\(\.?50\)/.test(file.text)), both.files[0].text.match(/scale\([^)]+\)/)?.[0]);
+check("duplicate file updated", both.files[0].text === both.files[1].text && both.files[1].changed);
+const voice = TunerCore.analyzeItem({
+  id: "sipplay-voice-input-wave",
+  name: "语音",
+  files: [{ name: "voice.html", role: "html", text: "<!doctype html><script>function frame(){const local=.04+.35*noise; const contour=.19; const presence=.35; const strength=.36*this.smoothedLevel; this.time+=dt*this.speed; requestAnimationFrame(this.frame)}</script>" }],
+});
+check("voice limited", voice.coverage.level === "limited" && voice.coverage.title === "仅限制可改" && voice.params.some((item) => item.key === "local" && item.unit === "unitless"));
+const relic = TunerCore.analyzeItem({ id: "sipplay-relic-journey", name: "外壳", files: [{ name: "relic.html", role: "html", text: "<!doctype html><iframe srcdoc=\"" + "x".repeat(20) + "\"></iframe>" }] });
+check("relic unsupported", relic.coverage.level === "unsupported" && relic.coverage.title === "暂不支持" && relic.layers.length === 0);
 
 console.log(failed ? "\n" + failed + " failed" : "\nall passed");
 process.exit(failed ? 1 : 0);

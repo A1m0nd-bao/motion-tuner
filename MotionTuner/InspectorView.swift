@@ -3,6 +3,7 @@ import SwiftUI
 
 struct InspectorView: View {
     @EnvironmentObject private var model: AppModel
+    @State private var expandedSections: [String: Bool] = [:]
 
     var body: some View {
         Group {
@@ -28,6 +29,8 @@ struct InspectorView: View {
                 header(document)
                 if document.analysis.readOnly {
                     banner(document.analysis.readOnlyReason.isEmpty ? "此条目只读。" : document.analysis.readOnlyReason, tint: .orange)
+                } else if !document.analysis.coverage.title.isEmpty {
+                    banner(document.analysis.coverage.title + "。" + document.analysis.coverage.detail, tint: document.analysis.coverage.level == "unsupported" ? .orange : .secondary)
                 }
                 if document.analysis.containsLottie {
                     banner("含 Lottie，本轮不调。", tint: .orange)
@@ -39,12 +42,26 @@ struct InspectorView: View {
                 if !document.analysis.readOnly {
                     parameterSection("Motion 弹簧", params(document, spring: "motion"))
                     parameterSection("自定义弹簧", params(document, spring: "custom"), note: "stiffness / damping / mass，和 bounce + duration 分开。")
-                    parameterSection("时长", grouped(document, "duration"))
-                    parameterSection("延迟", grouped(document, "delay"))
-                    parameterSection("交错", grouped(document, "stagger"))
-                    parameterSection("缓动", grouped(document, "easing"))
-                    parameterSection("分段时间点", grouped(document, "segment"), note: "times 用 0–1，关键帧用 0–100%。改的时候不会越过相邻分段原来的值。")
-                    parameterSection("其他", grouped(document, "other"))
+                    let blocks = organized(document)
+                    let total = blocks.reduce(0) { $0 + $1.params.count }
+                    if total > 12 {
+                        Text("参数按动画或图层分组。组比较多时默认收起，展开后再改里面的数。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(blocks) { block in
+                        DisclosureGroup(isExpanded: expanded(block.title, count: block.params.count, total: total)) {
+                            VStack(alignment: .leading, spacing: 12) {
+                                ForEach(block.params) { param in
+                                    ParameterCard(param: param)
+                                }
+                            }
+                            .padding(.top, 8)
+                        } label: {
+                            Text(block.title + " · " + String(block.params.count))
+                                .font(.headline)
+                        }
+                    }
                     candidates(document)
                     layersSection(document)
                 }
@@ -118,10 +135,28 @@ struct InspectorView: View {
         }
     }
 
-    private func grouped(_ document: OpenDocument, _ group: String) -> [MotionParam] {
-        document.analysis.params.filter { param in
-            param.role != "literal-candidate" && springFamily(param, document) == nil && param.meaningGroup == group
+    private func organized(_ document: OpenDocument) -> [ParamBlock] {
+        let params = document.analysis.params.filter { param in
+            param.role != "literal-candidate" && springFamily(param, document) == nil
         }
+        var order: [String] = []
+        var buckets: [String: [MotionParam]] = [:]
+        for param in params {
+            let title = (param.section?.isEmpty == false ? param.section! : "整体")
+            if buckets[title] == nil {
+                order.append(title)
+                buckets[title] = []
+            }
+            buckets[title, default: []].append(param)
+        }
+        return order.map { ParamBlock(title: $0, params: buckets[$0] ?? []) }
+    }
+
+    private func expanded(_ title: String, count: Int, total: Int) -> Binding<Bool> {
+        Binding(
+            get: { expandedSections[title] ?? (total <= 16 && count <= 8) },
+            set: { expandedSections[title] = $0 }
+        )
     }
 
     private func springFamily(_ param: MotionParam, _ document: OpenDocument) -> String? {
@@ -304,6 +339,12 @@ struct InspectorView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
     }
+}
+
+private struct ParamBlock: Identifiable {
+    var title: String
+    var params: [MotionParam]
+    var id: String { title }
 }
 
 private struct ParameterCard: View {
