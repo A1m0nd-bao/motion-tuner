@@ -55,8 +55,8 @@ final class TunerEngine {
         try decode([RemoteRef].self, method: "collectReferencesJSON", TextBlob(text: text))
     }
 
-    func previewScript(_ analysis: Analysis, tag: String) throws -> String {
-        try decode(String.self, method: "applyPreviewJSON", PreviewRequest(analysis: analysis, tag: tag))
+    func previewScript(_ analysis: Analysis, tag: String, selectedLayerID: String) throws -> String {
+        try decode(String.self, method: "applyPreviewJSON", PreviewRequest(analysis: analysis, tag: tag, selectedLayerID: selectedLayerID))
     }
 
     private func decode<T: Decodable, Input: Encodable>(_ type: T.Type, method: String, _ input: Input) throws -> T {

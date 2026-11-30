@@ -39,8 +39,14 @@ struct InspectorView: View {
                 if !document.analysis.readOnly {
                     parameterSection("Motion 弹簧", params(document, spring: "motion"))
                     parameterSection("自定义弹簧", params(document, spring: "custom"), note: "stiffness / damping / mass，和 bounce + duration 分开。")
-                    parameterSection("参数", params(document, spring: nil))
+                    parameterSection("时长", grouped(document, "duration"))
+                    parameterSection("延迟", grouped(document, "delay"))
+                    parameterSection("交错", grouped(document, "stagger"))
+                    parameterSection("缓动", grouped(document, "easing"))
+                    parameterSection("分段时间点", grouped(document, "segment"), note: "times 用 0–1，关键帧用 0–100%。改的时候不会越过相邻分段原来的值。")
+                    parameterSection("其他", grouped(document, "other"))
                     candidates(document)
+                    layersSection(document)
                 }
                 if !document.analysis.notices.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
@@ -112,6 +118,12 @@ struct InspectorView: View {
         }
     }
 
+    private func grouped(_ document: OpenDocument, _ group: String) -> [MotionParam] {
+        document.analysis.params.filter { param in
+            param.role != "literal-candidate" && springFamily(param, document) == nil && param.meaningGroup == group
+        }
+    }
+
     private func springFamily(_ param: MotionParam, _ document: OpenDocument) -> String? {
         if let spring = param.spring { return spring }
         if param.key == "bounce" { return "motion" }
@@ -145,9 +157,9 @@ struct InspectorView: View {
         let items = document.analysis.params.filter { $0.role == "literal-candidate" }
         return VStack(alignment: .leading, spacing: 12) {
             if !items.isEmpty {
-                Text("未确认字面量")
+                Text("未定位字面量")
                     .font(.headline)
-                Text("这些是扫到的 duration 或缓动数组。勾选后才会写回，默认不动。")
+                Text("周围对不上动画名、选择器或变量。勾选后才会写回。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 ForEach(items) { param in
@@ -163,10 +175,109 @@ struct InspectorView: View {
                     .padding(10)
                     .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
                 }
-            } else if params(document, spring: nil).isEmpty && params(document, spring: "motion").isEmpty && params(document, spring: "custom").isEmpty {
-                Text("没有可直接写回的参数。")
+            }
+        }
+    }
+
+    private func layersSection(_ document: OpenDocument) -> some View {
+        let layers = document.analysis.layers
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("图层")
+                .font(.headline)
+            if layers.isEmpty {
+                Text("没有能绑回源码的图层。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("点一层，预览里会标出来。x/y 按这个元素原来的写法改。图片可以换成同目录的文件。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(layers) { layer in
+                            let selected = document.selectedLayerID == layer.id
+                            Button {
+                                model.selectLayer(layer.id)
+                            } label: {
+                                HStack(alignment: .firstTextBaseline) {
+                                    Text(layer.label)
+                                        .font(.callout)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text(layer.kind)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(selected ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .frame(maxHeight: 220)
+                if let layer = layers.first(where: { $0.id == document.selectedLayerID }) {
+                    layerEditor(layer)
+                }
+            }
+        }
+    }
+
+    private func layerEditor(_ layer: MotionLayer) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(layer.source)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if layer.bindings.x != nil {
+                layerNumber(layer, field: "x", title: layer.xTitle, value: layer.x ?? 0, unit: layer.unitTitle(layer.xUnit, binding: layer.bindings.x))
+            }
+            if layer.bindings.y != nil {
+                layerNumber(layer, field: "y", title: layer.yTitle, value: layer.y ?? 0, unit: layer.unitTitle(layer.yUnit, binding: layer.bindings.y))
+            }
+            if layer.bindings.opacity != nil {
+                layerNumber(layer, field: "opacity", title: "不透明度", value: layer.opacity ?? 0, unit: "0–1")
+            }
+            if layer.bindings.width != nil {
+                layerNumber(layer, field: "width", title: "宽", value: layer.width ?? 0, unit: layer.unitTitle(nil, binding: layer.bindings.width))
+            }
+            if layer.bindings.height != nil {
+                layerNumber(layer, field: "height", title: "高", value: layer.height ?? 0, unit: layer.unitTitle(nil, binding: layer.bindings.height))
+            }
+            if layer.bindings.x == nil && layer.bindings.y == nil && layer.bindings.width == nil && layer.bindings.height == nil && layer.bindings.opacity == nil && layer.imageKind.isEmpty {
+                Text("这一层没有可写回的位置或尺寸。")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            if !layer.imageKind.isEmpty {
+                Button("替换图片") { model.replaceLayerImage() }
+                Text(layer.imageSrc.isEmpty ? "当前是内嵌图片" : layer.imageSrc)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            if !layer.notes.isEmpty {
+                Text(layer.notes)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(10)
+        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func layerNumber(_ layer: MotionLayer, field: String, title: String, value: Double, unit: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            PreciseNumberControl(
+                value: Binding(get: { value }, set: { model.setLayerNumber(id: layer.id, field: field, $0) }),
+                range: field == "opacity" ? 0...1 : nil,
+                step: field == "opacity" ? 0.01 : 1,
+                unit: unit
+            )
         }
     }
 

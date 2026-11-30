@@ -1,5 +1,7 @@
 /* 动效调参核心。纯函数，供 macOS JavaScriptCore 与 node 测试共用。
-   不改写比例表达式、times 数组、关键帧百分比、路径 d，也不拆 vendor / base64 包。 */
+   不改写比例表达式、路径 d、形变端点，也不拆 vendor / base64 包。
+   能从上下文读懂的时长、延迟、缓动、分段时间点直接可改。
+   times 数组和关键帧百分比按原顺序写回。图层位置和图片地址按源码原来的写法写回。 */
 (function (root) {
   const SITE = "https://a1m0nd-bao.github.io/loci-motion-preview/";
   const ATTRS = ["flow-duration", "click-duration", "duration", "bounce", "strength", "interval", "speed"];
@@ -71,10 +73,44 @@
   function constUnit(name, value) {
     if (typeof value === "string") return /cubic-bezier|^\[[\d.\s,-]+\]$/.test(value) ? "cubic-bezier" : "unitless";
     if (/_MS$/i.test(name) || /Ms$/.test(name)) return "ms";
-    if (name === "bounce" || name === "strength" || name === "speed" || /^(STIFFNESS|DAMPING|MASS)$/i.test(name)) return "unitless";
+    if (name === "bounce" || name === "strength" || name === "speed" || /^(STIFFNESS|DAMPING|MASS|OMEGA)$/i.test(name)) return "unitless";
     if (typeof value === "number" && Number.isInteger(value) && Math.abs(value) >= 100) return "ms";
     if (typeof value === "number") return "s";
     return "unitless";
+  }
+
+  function inferGroup(key, type, spring) {
+    if (spring) return "spring";
+    if (type === "easing") return "easing";
+    const name = String(key || "");
+    if (/delay/i.test(name)) return "delay";
+    if (/stagger/i.test(name)) return "stagger";
+    if (/duration|interval/i.test(name)) return "duration";
+    if (/ease|easing|bezier/i.test(name)) return "easing";
+    return "other";
+  }
+
+  function formatQty(value, unit) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return String(value);
+    if (unit === "ms") return String(Math.round(n)) + " 毫秒";
+    if (unit === "percent") return trimNum(n) + "%";
+    if (unit === "s" || unit === "s-css") return trimNum(n) + " 秒";
+    return trimNum(n);
+  }
+
+  function trimNum(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return String(value);
+    const text = String(Math.round(n * 100000) / 100000);
+    return text;
+  }
+
+  function prettyRaw(raw) {
+    const text = String(raw);
+    if (text.startsWith(".")) return "0" + text;
+    if (text.startsWith("-.")) return "-0" + text.slice(1);
+    return text;
   }
 
   function evalModule(source, extraReturn) {
@@ -300,6 +336,53 @@
     return ranges.some(([start, end]) => index >= start && index < end);
   }
 
+  function hidden(file, index) {
+    return inRanges(index, (file && file.ignored) || []);
+  }
+
+  function dataURIRanges(text) {
+    const ranges = [];
+    const re = /data:[a-z]+\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]{40,}/gi;
+    let match;
+    while ((match = re.exec(text))) ranges.push([match.index, match.index + match[0].length]);
+    return ranges;
+  }
+
+  function vendorRanges(text) {
+    const ranges = [];
+    const re = /<script\b[^>]*>/gi;
+    let match;
+    while ((match = re.exec(text))) {
+      const bodyStart = match.index + match[0].length;
+      const close = text.indexOf("</script>", bodyStart);
+      if (close < 0) break;
+      const body = text.slice(bodyStart, close);
+      if (body.length < 8000) continue;
+      const head = body.slice(0, 40000);
+      const vendor = /motion-reveal|@license|applyToOptions/.test(head);
+      if (!vendor) continue;
+      let cut = close;
+      const lines = body.split("\n");
+      let offset = 0;
+      for (const line of lines) {
+        if (line.length < 240 && /^(?:export\s+)?function\s+define[A-Za-z0-9_]+\s*\(/.test(line.trim())) {
+          cut = bodyStart + offset;
+          break;
+        }
+        offset += line.length + 1;
+      }
+      if (cut - bodyStart > 1000) ranges.push([bodyStart, cut]);
+    }
+    return ranges;
+  }
+
+  function attachIgnored(file) {
+    file.ignored = []
+      .concat(lottieRanges(file.text))
+      .concat(dataURIRanges(file.text))
+      .concat(vendorRanges(file.text));
+  }
+
   function containsLottie(text) {
     return /lottie-web|lottie\.loadAnimation|dotlottie|lottie-player|bodymovin|<lottie-player/i.test(text);
   }
@@ -357,6 +440,7 @@
       max: null,
       step: null,
       role: "const",
+      group: partial && partial.group ? partial.group : inferGroup(partial && partial.key, partial && partial.type, partial && partial.spring),
       source: "",
       notes: "",
       confirmed: true,
@@ -387,6 +471,7 @@
     const attrRe = new RegExp("(?:^|[\\s<])(" + ATTRS.join("|") + ")\\s*=\\s*([\"'])(" + NUM + ")\\2", "g");
     let match;
     while ((match = attrRe.exec(text))) {
+      if (hidden(file, match.index)) continue;
       const name = match[1];
       const raw = match[3];
       const start = match.index + match[0].lastIndexOf(raw);
@@ -404,6 +489,7 @@
     }
     const getterRe = new RegExp("getAttribute\\(\\s*([\"'])(" + ATTRS.join("|") + ")\\1\\s*\\)\\s*\\)*\\s*(?:\\?\\?|\\|\\|)\\s*(" + NUM + ")", "g");
     while ((match = getterRe.exec(text))) {
+      if (hidden(file, match.index)) continue;
       const name = match[2];
       const raw = match[3];
       const start = match.index + match[0].lastIndexOf(raw);
@@ -439,6 +525,7 @@
         max: spec.max != null ? spec.max : (control ? control.max : null),
         step: control && control.step != null ? control.step : (spec.unit === "ms" ? 1 : 0.01),
         role: spec.role,
+        group: spec.group || inferGroup(spec.key, "number", spec.spring || null),
         source: "",
         notes: spec.notes || "",
         confirmed: spec.confirmed !== false,
@@ -473,6 +560,7 @@
     const re = /(--[A-Za-z0-9-]*(?:duration|delay|interval|speed|bounce|ease)[A-Za-z0-9-]*)\s*:\s*([0-9]*\.?[0-9]+)(ms|s)\b/g;
     let match;
     while ((match = re.exec(file.text))) {
+      if (hidden(file, match.index)) continue;
       const raw = match[2];
       const suffix = match[3];
       const start = match.index + match[0].lastIndexOf(raw + suffix);
@@ -498,13 +586,18 @@
     const re = new RegExp("(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*(?:([\"'])((?:\\\\.|(?!\\2)[\\s\\S])*?)\\2|(" + NUM + "))", "g");
     let match;
     while ((match = re.exec(file.text))) {
+      if (hidden(file, match.index)) continue;
       const name = match[1];
       const quoted = match[3];
       const numeric = match[4];
-      const tunable = /^(DUR|DURATION|EASING|SPEED|BOUNCE|INTERVAL|STIFFNESS|DAMPING|MASS)$/i.test(name)
+      const tunable = /^(DUR|DURATION|EASING|SPEED|BOUNCE|INTERVAL|STIFFNESS|DAMPING|MASS|OMEGA)$/i.test(name)
         || /_MS$/i.test(name) || /Ms$/.test(name)
         || /duration/i.test(name) || /easing/i.test(name) || /^baseDuration/i.test(name);
       if (!tunable) continue;
+      if (/^omega$/i.test(name)) {
+        const around = file.text.slice(Math.max(0, match.index - 240), match.index + 240);
+        if (!/velocity|requestAnimationFrame|decay/.test(around)) continue;
+      }
       if (quoted != null) {
         const bezier = /cubic-bezier\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\)/.exec(quoted);
         if (!bezier && !/easing/i.test(name)) continue;
@@ -518,6 +611,7 @@
             unit: "cubic-bezier",
             type: "easing",
             role: "const",
+            group: "easing",
             source: "常量 " + name + " · " + basename(file.name),
             confirmed: true,
             step: 0.01,
@@ -544,7 +638,10 @@
         kind: "number",
         sourceBit: "常量 " + name,
         spring,
-        notes: unit === "ms" ? "这是毫秒常量，不会按秒解释。" : (unit === "s" ? "这是秒常量，不会按毫秒解释。" : ""),
+        group: /^omega$/i.test(name) ? "other" : inferGroup(name, "number", spring),
+        notes: /^omega$/i.test(name)
+          ? "逐帧弹簧的角频率，不是秒也不是毫秒。表达式里另写的同一个数、路径插帧和 data URI 不会跟着改。"
+          : (unit === "ms" ? "这是毫秒常量，不会按秒解释。" : (unit === "s" ? "这是秒常量，不会按毫秒解释。" : "")),
       });
     }
   }
@@ -552,10 +649,11 @@
   function scanCustomSpring(file, params) {
     const text = file.text;
     const def = /function\s+createMotionSpring\s*\(\s*\{([^}]{0,300})\}/.exec(text);
-    if (def) bindSpringObject(params, file.name, def[1], def.index, "自定义弹簧默认参数");
+    if (def && !hidden(file, def.index)) bindSpringObject(params, file.name, def[1], def.index, "自定义弹簧默认参数");
     const callRe = /createMotionSpring\s*\(\s*\{([^}]{0,500})\}/g;
     let match;
     while ((match = callRe.exec(text))) {
+      if (hidden(file, match.index)) continue;
       bindSpringObject(params, file.name, match[1], match.index + match[0].indexOf("{") + 1, "自定义弹簧调用");
     }
   }
@@ -586,7 +684,7 @@
   function scanMotionValues(file, params, controls) {
     const re = /querySelector\(\s*["']#demo["']\s*\)\s*,\s*["'][^"']+["']\s*,\s*(\{[\s\S]{0,500}?\})/;
     const match = re.exec(file.text);
-    if (!match) return;
+    if (!match || hidden(file, match.index)) return;
     let data;
     try { data = JSON.parse(match[1]); } catch { return; }
     const objectStart = match.index + match[0].length - match[1].length;
@@ -617,81 +715,1094 @@
     }
   }
 
-  function scanCandidates(file, params) {
-    const text = file.text;
-    const blocked = lottieRanges(text);
-    const occupied = params.flatMap((param) => param.bindings.filter((binding) => binding.file === file.name).map((binding) => [binding.start, binding.end]));
-    const durationRe = new RegExp("\\bduration\\s*:\\s*(" + NUM + ")\\b", "g");
-    const groups = new Map();
+  const EASE_KEYWORDS = {
+    linear: [0, 0, 1, 1],
+    ease: [0.25, 0.1, 0.25, 1],
+    "ease-in": [0.42, 0, 1, 1],
+    "ease-out": [0, 0, 0.58, 1],
+    "ease-in-out": [0.42, 0, 0.58, 1],
+  };
+  const TARGET_TITLES = {
+    house: "房屋", fill: "填白", arrow: "箭头", slash: "斜杠", solid: "实心", press: "按压",
+    ring: "圆环", reveal: "展开", glyph: "图标", symbol: "符号", outline: "轮廓",
+  };
+  const NOISE_TAGS = new Set(["script", "style", "head", "meta", "link", "br", "wbr", "defs", "title", "desc", "metadata", "stop", "filter", "lineargradient", "radialgradient", "pattern", "mask"]);
+
+  function taken(params, fileName, index) {
+    return params.some((param) => (param.bindings || []).some((binding) => binding.file === fileName && index >= binding.start && index < binding.end));
+  }
+
+  function addUnderstood(params, spec) {
+    let param = params.find((item) => item.key === spec.key && item.role === spec.role);
+    if (!param) {
+      param = blankParam({
+        key: spec.key,
+        label: spec.label,
+        value: spec.value,
+        unit: spec.unit,
+        type: spec.type || "number",
+        min: spec.min != null ? spec.min : null,
+        max: spec.max != null ? spec.max : null,
+        step: spec.step != null ? spec.step : (spec.unit === "ms" ? 1 : 0.01),
+        role: spec.role,
+        group: spec.group,
+        source: spec.source || "",
+        notes: spec.notes || "",
+        confirmed: spec.confirmed !== false,
+      });
+      params.push(param);
+    }
+    addBinding(param, spec.binding);
+    if (spec.source) {
+      const bits = new Set(param.source ? param.source.split("；") : []);
+      bits.add(spec.source);
+      const list = [...bits].filter(Boolean);
+      param.source = list.slice(0, 4).join("；") + (list.length > 4 ? "；等" : "");
+    }
+    return param;
+  }
+
+  function readBraceBlock(text, openIndex) {
+    let depth = 0;
+    let quote = "";
+    for (let i = openIndex; i < text.length; i++) {
+      const c = text[i];
+      if (quote) {
+        if (c === "\\") { i += 1; continue; }
+        if (c === quote) quote = "";
+        continue;
+      }
+      if (c === "/" && text[i + 1] === "*") {
+        const end = text.indexOf("*/", i + 2);
+        i = end < 0 ? text.length : end + 1;
+        continue;
+      }
+      if (c === "\"" || c === "'" || c === "`") { quote = c; continue; }
+      if (c === "{") depth += 1;
+      else if (c === "}") {
+        depth -= 1;
+        if (depth === 0) return { bodyStart: openIndex + 1, bodyEnd: i, end: i + 1 };
+      }
+    }
+    return null;
+  }
+
+  function eachKeyframe(text, fn) {
+    const re = /@(-webkit-)?keyframes\s+([A-Za-z_][\w-]*)\s*\{/g;
     let match;
-    while ((match = durationRe.exec(text))) {
-      const start = match.index + match[0].length - match[1].length;
-      if (inRanges(start, blocked) || inRanges(start, occupied)) continue;
-      const value = parseNumber(match[1]);
-      if (value === 0) continue;
-      const key = "duration:" + match[1];
-      if (!groups.has(key)) groups.set(key, { raw: match[1], value, bindings: [] });
-      groups.get(key).bindings.push({ file: file.name, start, end: start + match[1].length, original: match[1], kind: "number" });
-    }
-    let count = 0;
-    for (const group of groups.values()) {
-      if (count >= 16) break;
-      count += 1;
-      const param = blankParam({
-        key: "duration@" + group.raw,
-        label: "duration: " + group.raw,
-        value: group.value,
-        unit: constUnit("duration", group.value),
-        type: "number",
-        role: "literal-candidate",
-        source: "未确认字面量 · " + basename(file.name) + " · " + group.bindings.length + " 处",
-        notes: "需要勾选确认后才会写回。比例表达式、times 和关键帧百分比不会进入这里。",
-        confirmed: false,
-        step: Number.isInteger(group.value) && Math.abs(group.value) >= 100 ? 1 : 0.01,
-      });
-      param.bindings = group.bindings;
-      params.push(param);
-    }
-    const curveRe = /cubic-bezier\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\)|ease\s*:\s*\[\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\]/g;
-    const curves = new Map();
-    while ((match = curveRe.exec(text))) {
-      const start = match.index;
-      const end = start + match[0].length;
-      if (inRanges(start, blocked) || inRanges(start, occupied)) continue;
-      if (/times\s*:\s*\[[^\]]*cubic-bezier/.test(text.slice(Math.max(0, start - 40), start))) continue;
-      const nums = (match[1] != null ? match.slice(1, 5) : match.slice(5, 9)).map(Number);
-      const signature = nums.join(",");
-      if (!curves.has(signature)) curves.set(signature, { nums, samples: [] });
-      curves.get(signature).samples.push({ file: file.name, start, end, original: match[0], kind: match[1] != null ? "easing" : "ease-array" });
-    }
-    let curvesKept = 0;
-    for (const group of curves.values()) {
-      if (curvesKept >= 8) break;
-      curvesKept += 1;
-      const param = blankParam({
-        key: "ease@" + group.nums.join(","),
-        label: "缓动 " + group.nums.map((n) => String(n)).join(", "),
-        value: group.nums,
-        unit: "cubic-bezier",
-        type: "easing",
-        role: "literal-candidate",
-        source: "未确认缓动 · " + basename(file.name) + " · " + group.samples.length + " 处",
-        notes: "四个数对应 cubic-bezier 或 Motion ease 数组。确认前只展示，不写回。",
-        confirmed: false,
-        step: 0.01,
-      });
-      param.bindings = group.samples;
-      params.push(param);
+    while ((match = re.exec(text))) {
+      const block = readBraceBlock(text, match.index + match[0].length - 1);
+      if (!block) continue;
+      fn({ name: match[2], start: match.index, bodyStart: block.bodyStart, bodyEnd: block.bodyEnd, end: block.end });
+      re.lastIndex = block.end;
     }
   }
 
-  function collectNotices(text, extra) {
+  function splitTopComma(value) {
+    const parts = [];
+    let depth = 0;
+    let start = 0;
+    for (let i = 0; i < value.length; i++) {
+      const c = value[i];
+      if (c === "(") depth += 1;
+      else if (c === ")") depth = Math.max(0, depth - 1);
+      else if (c === "," && depth === 0) {
+        parts.push(value.slice(start, i));
+        start = i + 1;
+      }
+    }
+    parts.push(value.slice(start));
+    return parts.map((part) => part.trim()).filter(Boolean);
+  }
+
+  function tokenizeCssList(value) {
+    const tokens = [];
+    let i = 0;
+    const s = String(value || "");
+    while (i < s.length) {
+      while (s[i] === " " || s[i] === "\n" || s[i] === "\t") i += 1;
+      if (i >= s.length) break;
+      if (s.startsWith("cubic-bezier(", i) || s.startsWith("steps(", i) || s.startsWith("var(", i)) {
+        const open = s.indexOf("(", i);
+        let depth = 0;
+        let j = open;
+        for (; j < s.length; j++) {
+          if (s[j] === "(") depth += 1;
+          else if (s[j] === ")") {
+            depth -= 1;
+            if (depth === 0) { j += 1; break; }
+          }
+        }
+        tokens.push(s.slice(i, j));
+        i = j;
+        continue;
+      }
+      let j = i;
+      while (j < s.length && !/\s/.test(s[j]) && s[j] !== ",") j += 1;
+      tokens.push(s.slice(i, j));
+      i = j;
+    }
+    return tokens;
+  }
+
+  function parseTimeToken(token) {
+    const match = /^(-?(?:\d+\.\d+|\.\d+|\d+))(ms|s)$/.exec(token);
+    if (!match) return null;
+    const value = Number(match[1]);
+    if (!Number.isFinite(value)) return null;
+    return { raw: match[1], value, suffix: match[2], unit: match[2] === "ms" ? "ms" : "s-css" };
+  }
+
+  function findToken(text, from, to, token) {
+    let at = from;
+    while (at < to) {
+      const found = text.indexOf(token, at);
+      if (found < 0 || found + token.length > to) return -1;
+      const prev = found > 0 ? text[found - 1] : "";
+      const next = text[found + token.length] || "";
+      if (!/[\w.]/.test(prev) && !/[\w-]/.test(next)) return found;
+      at = found + 1;
+    }
+    return -1;
+  }
+
+  function selectorBefore(text, index) {
+    for (let j = index - 1; j >= 0; j--) {
+      const c = text[j];
+      if (c === "}") return "";
+      if (c === "{") {
+        let k = j - 1;
+        while (k >= 0 && text[k] !== "}" && text[k] !== "{" && text[k] !== "<" && text[k] !== "`") k -= 1;
+        return text.slice(k + 1, j).replace(/\/\*[\s\S]*?\*\//g, "").trim();
+      }
+    }
+    return "";
+  }
+
+  function usableSelector(selector) {
+    if (!selector || selector.length > 180) return false;
+    if (/[{}();=@$]/.test(selector)) return false;
+    return /[.#A-Za-z*]/.test(selector);
+  }
+
+  function selectorTitle(selector) {
+    const first = String(selector || "").split(",")[0].replace(/\/\*[\s\S]*?\*\//g, "").trim();
+    const base = first.replace(/::?[a-zA-Z-]+(\([^)]*\))?/g, "").trim();
+    const classes = [...base.matchAll(/\.([A-Za-z_][\w-]*)/g)].map((match) => match[1]);
+    if (classes.length) return classes[classes.length - 1];
+    const id = /#([A-Za-z_][\w-]*)/.exec(base);
+    if (id) return id[1];
+    const tag = /^([a-zA-Z][\w-]*)/.exec(base);
+    return tag ? tag[1] : first.slice(0, 24);
+  }
+
+  function targetTitle(name) {
+    return TARGET_TITLES[name] || name;
+  }
+
+  function meaningfulTarget(name) {
+    if (!name) return "";
+    if (/^(frames|frame|selector|node|el|element|target|e|t|n|s|i|a)$/i.test(name)) return "";
+    return name;
+  }
+
+  function sideTitle(name, text, itemName) {
+    if (!name) return "";
+    const cup = /碰杯|cheers|杯/.test(String(text || "") + "\n" + String(itemName || ""));
+    if (/left/i.test(name)) return cup ? "左杯" : "左侧";
+    if (/right/i.test(name)) return cup ? "右杯" : "右侧";
+    return "";
+  }
+
+  function enclosingArrayName(text, index) {
+    let depth = 0;
+    const start = text[index] === "[" ? index - 1 : index;
+    for (let i = start; i >= 0; i--) {
+      const c = text[i];
+      if (c === "]") depth += 1;
+      else if (c === "[") {
+        if (depth === 0) {
+          const before = text.slice(Math.max(0, i - 90), i);
+          const match = /([A-Za-z_$][\w$]*)\s*(?:=|:)\s*$/.exec(before) || /([A-Za-z_$][\w$]*)\s*$/.exec(before);
+          const name = match ? match[1] : "";
+          if (name && !/^(ease|easing|times|cubic|bezier)$/i.test(name)) return name;
+        } else depth -= 1;
+      }
+    }
+    return "";
+  }
+
+  function objectOffset(text, index) {
+    let depth = 0;
+    for (let i = index; i >= 0; i--) {
+      if (text[i] === "}") depth += 1;
+      else if (text[i] === "{") {
+        if (depth === 0) {
+          const body = text.slice(i, Math.min(text.length, i + 320));
+          const match = /offset\s*:\s*(-?(?:\d+\.\d+|\.\d+|\d+))/.exec(body);
+          return match ? match[1] : "";
+        }
+        depth -= 1;
+      }
+    }
+    return "";
+  }
+
+  function fadeName(before) {
+    const anim = before.lastIndexOf(".animate(");
+    if (anim < 0 || before.length - anim > 450) return "";
+    const ops = [...before.slice(anim).matchAll(/opacity\s*:\s*([0-9.]+|current)/g)];
+    if (ops.length < 2) return "";
+    const first = ops[0][1];
+    const last = ops[ops.length - 1][1];
+    if (last === "0") return "淡出";
+    if (first === "0" && last !== "0") return "淡入";
+    return "";
+  }
+
+  function animateTarget(before) {
+    const matches = [...before.matchAll(/animate\(\s*(?:this\.)?([A-Za-z_$][\w$]*)/g)];
+    if (!matches.length) return "";
+    const last = matches[matches.length - 1];
+    if (before.length - last.index > 520) return "";
+    return last[1];
+  }
+
+  function describeJsTiming(text, index, kind, value, unit) {
+    const before = text.slice(Math.max(0, index - 750), index);
+    const qty = formatQty(value, unit);
+    const noun = kind === "delay" ? "延迟" : kind === "stagger" ? "交错" : "时长";
+    if (kind === "duration" && /\bripple\b/.test(before.slice(-700))) {
+      return { confident: true, label: "涟漪时长 " + qty, slug: "ripple" };
+    }
+    const fade = fadeName(before);
+    if (fade && kind === "duration") return { confident: true, label: fade + "时长 " + qty, slug: fade };
+    const target = meaningfulTarget(animateTarget(before));
+    if (target) return { confident: true, label: targetTitle(target) + " " + noun + " " + qty, slug: target };
+    return { confident: false, label: "未定位" + noun + " " + qty, slug: "anon" };
+  }
+
+  function describeEase(text, index, itemName) {
+    const before = text.slice(Math.max(0, index - 900), index);
+    const arrayName = enclosingArrayName(text, index);
+    const offset = objectOffset(text, index);
+    const side = sideTitle(arrayName, text, itemName);
+    if (side) {
+      const off = offset ? " · offset " + prettyRaw(offset) : "";
+      return { confident: true, label: side + "缓动" + off, slug: (arrayName || side) + ":" + (offset || "na") };
+    }
+    if (arrayName && offset) {
+      return { confident: true, label: arrayName + " 缓动 · offset " + prettyRaw(offset), slug: arrayName + ":" + offset };
+    }
+    const fade = fadeName(before);
+    if (fade) return { confident: true, label: fade + "缓动", slug: "fade:" + fade };
+    const target = meaningfulTarget(animateTarget(before));
+    if (target) {
+      const prop = motionProp(before);
+      return { confident: true, label: targetTitle(target) + (prop || "") + "缓动", slug: "target:" + target + ":" + (prop || "ease") };
+    }
+    if (/\btiming\b/.test(before.slice(-180))) {
+      if (/提亮/.test(text)) return { confident: true, label: "提亮缓动", slug: "timing:highlight" };
+      if (/落定/.test(text)) return { confident: true, label: "落定缓动", slug: "timing:settle" };
+      if (/填白/.test(text)) return { confident: true, label: "填白缓动", slug: "timing:fill" };
+      const shortName = String(itemName || "").split("·")[0].trim();
+      if (shortName) return { confident: true, label: shortName + " 缓动", slug: "timing:item" };
+    }
+    return { confident: false, label: "", slug: "" };
+  }
+
+  function bezierParts(token) {
+    const match = /cubic-bezier\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\)/.exec(token);
+    return match ? match.slice(1, 5).map(Number) : null;
+  }
+
+  function pushEase(params, file, spec) {
+    addUnderstood(params, {
+      key: spec.key,
+      label: spec.label,
+      value: spec.value,
+      unit: "cubic-bezier",
+      type: "easing",
+      role: spec.confirmed === false ? "literal-candidate" : "easing",
+      group: "easing",
+      source: spec.source,
+      notes: spec.notes || "四个数是 cubic-bezier 或 Motion ease 数组。",
+      confirmed: spec.confirmed !== false,
+      step: 0.01,
+      binding: spec.binding,
+    });
+  }
+
+  function scanStyleMotion(file, params) {
+    const text = file.text;
+    const frames = [];
+    eachKeyframe(text, (kf) => {
+      if (hidden(file, kf.start)) return;
+      frames.push([kf.start, kf.end]);
+      const stops = [];
+      let cursor = kf.bodyStart;
+      while (cursor < kf.bodyEnd) {
+        while (cursor < kf.bodyEnd && /\s/.test(text[cursor])) cursor += 1;
+        if (text.startsWith("/*", cursor)) {
+          const end = text.indexOf("*/", cursor + 2);
+          cursor = end < 0 ? kf.bodyEnd : end + 2;
+          continue;
+        }
+        const brace = text.indexOf("{", cursor);
+        if (brace < 0 || brace >= kf.bodyEnd) break;
+        const selector = text.slice(cursor, brace);
+        const block = readBraceBlock(text, brace);
+        if (!block) break;
+        const percents = [];
+        const percentRe = /(\d+\.\d+|\.\d+|\d+)\s*%/g;
+        let percent;
+        while ((percent = percentRe.exec(selector))) {
+          const start = cursor + percent.index;
+          percents.push({ raw: percent[1], value: Number(percent[1]), start, end: start + percent[1].length });
+        }
+        const body = text.slice(block.bodyStart, block.bodyEnd);
+        const easeRe = /animation-timing-function\s*:\s*([^;}{]+)/g;
+        let easeMatch;
+        while ((easeMatch = easeRe.exec(body))) {
+          const token = easeMatch[1].trim();
+          const abs = block.bodyStart + easeMatch.index;
+          const nums = bezierParts(token);
+          const keyword = EASE_KEYWORDS[token] ? token : "";
+          if (!nums && !keyword) continue;
+          const at = findToken(text, abs, block.bodyEnd, nums ? token.match(/cubic-bezier\([^)]*\)/)[0] : keyword);
+          if (at < 0 || taken(params, file.name, at)) continue;
+          const where = selector.replace(/\s+/g, " ").trim();
+          const label = kf.name + " 缓动 · " + (where || "关键帧");
+          const rawToken = nums ? text.slice(at, at + token.match(/cubic-bezier\([^)]*\)/)[0].length) : keyword;
+          pushEase(params, file, {
+            key: "ease:" + kf.name + ":" + where + ":" + (nums ? nums.join(",") : keyword),
+            label,
+            value: nums || EASE_KEYWORDS[keyword],
+            source: basename(file.name) + " · 关键帧 " + kf.name,
+            binding: {
+              file: file.name,
+              start: at,
+              end: at + rawToken.length,
+              original: rawToken,
+              kind: keyword ? "easing-keyword" : "easing",
+            },
+          });
+        }
+        for (const item of percents) stops.push(item);
+        cursor = block.end;
+      }
+      const ordered = stops.map((item, order) => ({ ...item, order }));
+      const sorted = [...ordered].sort((a, b) => a.value - b.value || a.order - b.order);
+      sorted.forEach((item, index) => {
+        item.min = index === 0 ? 0 : sorted[index - 1].value;
+        item.max = index === sorted.length - 1 ? 100 : sorted[index + 1].value;
+      });
+      ordered.forEach((item, index) => {
+        if (taken(params, file.name, item.start)) return;
+        addUnderstood(params, {
+          key: "segment:" + kf.name + ":" + item.raw + ":" + index,
+          label: kf.name + " 分段时间点 " + prettyRaw(item.raw) + "%",
+          value: item.value,
+          unit: "percent",
+          role: "segment",
+          group: "segment",
+          min: item.min,
+          max: item.max,
+          step: item.raw.includes(".") ? 0.01 : 1,
+          source: basename(file.name) + " · @keyframes " + kf.name,
+          notes: "百分比写回原位置，并保持不越过相邻分段的原值。",
+          binding: { file: file.name, start: item.start, end: item.end, original: item.raw, kind: "number" },
+        });
+      });
+    });
+
+    const declRe = /(animation(?:-duration|-delay|-timing-function)?|transition(?:-duration|-delay|-timing-function)?)\s*:/g;
+    let decl;
+    while ((decl = declRe.exec(text))) {
+      if (hidden(file, decl.index) || inRanges(decl.index, frames)) continue;
+      const valueStart = decl.index + decl[0].length;
+      let depth = 0;
+      let valueEnd = valueStart;
+      while (valueEnd < text.length) {
+        const c = text[valueEnd];
+        if (c === "(") depth += 1;
+        else if (c === ")") depth = Math.max(0, depth - 1);
+        else if ((c === ";" || c === "}") && depth === 0) break;
+        valueEnd += 1;
+      }
+      const selector = selectorBefore(text, decl.index);
+      if (!usableSelector(selector) || /:/.test(selector)) continue;
+      const prop = decl[1].toLowerCase();
+      const rawValue = text.slice(valueStart, valueEnd).replace(/\s*!important\s*$/i, "").trim();
+      const title = selectorTitle(selector);
+      const source = basename(file.name) + " · " + selector.replace(/\s+/g, " ").trim();
+      if (prop === "animation" || prop === "transition") {
+        const items = prop === "animation" ? parseAnimationList(rawValue) : parseTransitionList(rawValue);
+        let cursor = valueStart;
+        for (const item of items) {
+          const place = prop === "animation" ? (item.name || title) : (title + (item.prop && item.prop !== "all" ? " " + item.prop : ""));
+          cursor = bindCssTime(params, file, text, cursor, valueEnd, item.duration, {
+            key: "css:" + place + ":duration:" + (item.duration ? item.duration.raw + item.duration.suffix : ""),
+            label: place + (prop === "transition" ? " 过渡 " : " 时长 ") + (item.duration ? formatQty(item.duration.value, item.duration.unit) : ""),
+            group: "duration",
+            source,
+          });
+          if (prop === "animation" && item.duration) {
+            const last = params[params.length - 1];
+            if (last && last.group === "duration" && last.label.startsWith(place + " 过渡 ")) {
+              last.label = place + " 时长 " + formatQty(item.duration.value, item.duration.unit);
+            }
+          }
+          cursor = bindCssTime(params, file, text, cursor, valueEnd, item.delay, {
+            key: "css:" + (prop === "animation" ? item.name || title : title) + ":delay:" + (item.delay ? item.delay.raw + item.delay.suffix : ""),
+            label: (prop === "animation" ? (item.name || title) : title) + " 动画延迟 " + (item.delay ? formatQty(item.delay.value, item.delay.unit) : ""),
+            group: "delay",
+            source,
+          });
+          if (item.easing) bindCssEase(params, file, text, valueStart, valueEnd, item.easing, place, source);
+        }
+      } else if (prop === "animation-duration" || prop === "transition-duration" || prop === "animation-delay" || prop === "transition-delay") {
+        const times = tokenizeCssList(rawValue).map(parseTimeToken).filter(Boolean);
+        let cursor = valueStart;
+        const delay = prop.endsWith("delay");
+        times.forEach((time, index) => {
+          cursor = bindCssTime(params, file, text, cursor, valueEnd, time, {
+            key: "css:" + title + ":" + prop + ":" + time.raw + time.suffix + ":" + index,
+            label: title + (delay ? " 动画延迟 " : " 时长 ") + formatQty(time.value, time.unit),
+            group: delay ? "delay" : "duration",
+            source,
+          });
+        });
+      } else if (prop.endsWith("timing-function")) {
+        for (const token of tokenizeCssList(rawValue)) {
+          const nums = bezierParts(token);
+          const keyword = EASE_KEYWORDS[token] ? token : "";
+          if (nums || keyword) bindCssEase(params, file, text, valueStart, valueEnd, { raw: keyword || token, nums, keyword }, title, source);
+        }
+      }
+      declRe.lastIndex = valueEnd;
+    }
+  }
+
+  function parseAnimationList(value) {
+    return splitTopComma(value).map((part) => {
+      const tokens = tokenizeCssList(part);
+      let name = "";
+      let duration = null;
+      let delay = null;
+      let easing = null;
+      let times = 0;
+      for (const token of tokens) {
+        if (token === "none") continue;
+        const time = parseTimeToken(token);
+        if (time) {
+          times += 1;
+          if (times === 1) duration = time;
+          else if (times === 2) delay = time;
+          continue;
+        }
+        const nums = bezierParts(token);
+        if (nums) { easing = { raw: token.match(/cubic-bezier\([^)]*\)/)[0], nums, keyword: "" }; continue; }
+        if (EASE_KEYWORDS[token]) { easing = { raw: token, nums: null, keyword: token }; continue; }
+        if (/^(infinite|normal|reverse|alternate|alternate-reverse|forwards|backwards|both|running|paused)$/.test(token)) continue;
+        if (/^-?\d/.test(token) || token.startsWith("var(") || token.startsWith("steps(")) continue;
+        if (!name) name = token;
+      }
+      return { name, duration, delay, easing };
+    }).filter((item) => item.name && item.name !== "none" && (item.duration || item.delay || item.easing));
+  }
+
+  function parseTransitionList(value) {
+    return splitTopComma(value).map((part) => {
+      const tokens = tokenizeCssList(part);
+      let prop = "";
+      let duration = null;
+      let delay = null;
+      let easing = null;
+      let times = 0;
+      for (const token of tokens) {
+        if (token === "none") continue;
+        const time = parseTimeToken(token);
+        if (time) {
+          times += 1;
+          if (times === 1) duration = time;
+          else if (times === 2) delay = time;
+          continue;
+        }
+        const nums = bezierParts(token);
+        if (nums) { easing = { raw: token.match(/cubic-bezier\([^)]*\)/)[0], nums, keyword: "" }; continue; }
+        if (EASE_KEYWORDS[token]) { easing = { raw: token, nums: null, keyword: token }; continue; }
+        if (!prop && /^[a-z-]+$/i.test(token)) prop = token;
+      }
+      return { prop: prop || "all", duration, delay, easing };
+    }).filter((item) => item.prop !== "none" && (item.duration || item.delay || item.easing));
+  }
+
+  function bindCssTime(params, file, text, cursor, valueEnd, time, spec) {
+    if (!time || time.value === 0) return cursor;
+    const at = findToken(text, cursor, valueEnd, time.raw + time.suffix);
+    if (at < 0) return cursor;
+    if (!taken(params, file.name, at)) {
+      addUnderstood(params, {
+        key: spec.key,
+        label: spec.label,
+        value: time.value,
+        unit: time.unit,
+        role: "css",
+        group: spec.group,
+        min: spec.group === "delay" ? null : 0,
+        step: time.unit === "ms" ? 1 : 0.01,
+        source: spec.source,
+        notes: "写回时保留 " + time.suffix + " 后缀，不换算单位。",
+        binding: { file: file.name, start: at, end: at + time.raw.length, original: time.raw, kind: "css-number" },
+      });
+    }
+    return at + time.raw.length + time.suffix.length;
+  }
+
+  function bindCssEase(params, file, text, valueStart, valueEnd, easing, place, source) {
+    if (!easing) return;
+    const token = easing.keyword || easing.raw;
+    const at = findToken(text, valueStart, valueEnd, token);
+    if (at < 0 || taken(params, file.name, at)) return;
+    pushEase(params, file, {
+      key: "ease:" + place + ":" + token,
+      label: place + " 缓动",
+      value: easing.nums || EASE_KEYWORDS[easing.keyword],
+      source,
+      binding: {
+        file: file.name,
+        start: at,
+        end: at + token.length,
+        original: token,
+        kind: easing.keyword ? "easing-keyword" : "easing",
+      },
+    });
+  }
+
+  function scanScriptMotion(file, params, itemName) {
+    const text = file.text;
+    const timingRe = new RegExp("\\b(duration|delay|stagger)\\s*[:=]\\s*(" + NUM + ")", "g");
+    let match;
+    while ((match = timingRe.exec(text))) {
+      const raw = match[2];
+      const start = match.index + match[0].length - raw.length;
+      if (hidden(file, start) || taken(params, file.name, start) || inComment(text, start) || skipMinified(text, start)) continue;
+      const next = text[start + raw.length] || "";
+      if (next === "*" || next === "/") continue;
+      const value = parseNumber(raw);
+      if (!Number.isFinite(value) || value === 0) continue;
+      if (match[1] !== "delay" && value < 0) continue;
+      const unit = constUnit(match[1] === "duration" ? "duration" : match[1], value);
+      const described = describeJsTiming(text, start, match[1], value, unit);
+      const group = match[1] === "delay" ? "delay" : match[1] === "stagger" ? "stagger" : "duration";
+      addUnderstood(params, {
+        key: (described.confident ? "js:" : "candidate:") + described.slug + ":" + group + ":" + raw,
+        label: described.label,
+        value,
+        unit,
+        role: described.confident ? "timing" : "literal-candidate",
+        group,
+        confirmed: described.confident,
+        step: unit === "ms" ? 1 : 0.01,
+        source: basename(file.name) + " · " + match[1],
+        notes: described.confident ? "从附近的动画对象读出的" + (group === "duration" ? "时长" : group === "delay" ? "延迟" : "交错") + "。" : "周围没有动画名、选择器或变量名。勾选后才写回。",
+        binding: { file: file.name, start, end: start + raw.length, original: raw, kind: "number" },
+      });
+    }
+    const curveRe = /cubic-bezier\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\)/g;
+    while ((match = curveRe.exec(text))) {
+      if (hidden(file, match.index) || taken(params, file.name, match.index) || inComment(text, match.index) || skipMinified(text, match.index)) continue;
+      const nums = match.slice(1, 5).map(Number);
+      const described = describeEase(text, match.index, itemName);
+      if (!described.confident && inMarkupProse(text, match.index)) continue;
+      pushEase(params, file, {
+        key: (described.confident ? "ease:" + described.slug : "candidate:ease") + ":" + nums.join(","),
+        label: described.confident ? described.label : "未定位缓动 " + nums.join(", "),
+        value: nums,
+        confirmed: described.confident,
+        source: basename(file.name) + (described.confident ? " · " + described.label : " · 未定位缓动"),
+        notes: described.confident ? "四个数按原来的 cubic-bezier 或 ease 数组写回。" : "周围对不上动画名或关键帧。勾选后才写回。",
+        binding: { file: file.name, start: match.index, end: match.index + match[0].length, original: match[0], kind: "easing" },
+      });
+    }
+    const tupleRe = /\[\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\]/g;
+    while ((match = tupleRe.exec(text))) {
+      if (hidden(file, match.index) || taken(params, file.name, match.index) || inComment(text, match.index) || skipMinified(text, match.index)) continue;
+      const around = text.slice(Math.max(0, match.index - 80), match.index);
+      if (!/ease/i.test(around) || /times\s*:\s*$/.test(around)) continue;
+      const nums = match.slice(1, 5).map(Number);
+      const described = describeEase(text, match.index, itemName);
+      if (!described.confident && inMarkupProse(text, match.index)) continue;
+      pushEase(params, file, {
+        key: (described.confident ? "ease:" + described.slug : "candidate:ease") + ":" + nums.join(","),
+        label: described.confident ? described.label : "未定位缓动 " + nums.join(", "),
+        value: nums,
+        confirmed: described.confident,
+        source: basename(file.name) + (described.confident ? " · " + described.label : " · 未定位缓动"),
+        notes: described.confident ? "四个数按原来的 ease 数组写回。" : "周围对不上动画名或关键帧。勾选后才写回。",
+        binding: { file: file.name, start: match.index, end: match.index + match[0].length, original: match[0], kind: "ease-array" },
+      });
+    }
+    const keywordRe = /easing\s*:\s*(['"])(linear|ease-in-out|ease-in|ease-out|ease)\1/g;
+    while ((match = keywordRe.exec(text))) {
+      const word = match[2];
+      const start = match.index + match[0].lastIndexOf(word);
+      if (hidden(file, start) || taken(params, file.name, start) || inComment(text, start) || skipMinified(text, start)) continue;
+      const described = describeEase(text, start, itemName);
+      if (!described.confident && inMarkupProse(text, start)) continue;
+      pushEase(params, file, {
+        key: (described.confident ? "ease:" + described.slug : "candidate:ease") + ":" + word,
+        label: described.confident ? described.label : "未定位缓动 " + word,
+        value: EASE_KEYWORDS[word],
+        confirmed: described.confident,
+        source: basename(file.name) + " · easing " + word,
+        notes: described.confident ? "改动四个数后会写成 cubic-bezier；不改则保持原来的关键字。" : "周围对不上动画。勾选后才写回。",
+        binding: { file: file.name, start, end: start + word.length, original: word, kind: "easing-keyword" },
+      });
+    }
+    const timesRe = /times\s*:\s*\[([^\]]+)\]/g;
+    while ((match = timesRe.exec(text))) {
+      if (hidden(file, match.index) || inComment(text, match.index) || skipMinified(text, match.index)) continue;
+      const body = match[1];
+      const parts = body.split(",");
+      if (!parts.length || parts.some((part) => !new RegExp("^\\s*" + NUM + "\\s*$").test(part))) continue;
+      const before = text.slice(Math.max(0, match.index - 500), match.index);
+      const target = meaningfulTarget(animateTarget(before));
+      const title = target ? targetTitle(target) : "分段";
+      const values = [];
+      let search = match.index + match[0].indexOf("[") + 1;
+      parts.forEach((part) => {
+        const raw = part.trim();
+        const at = text.indexOf(raw, search);
+        values.push({ raw, value: Number(raw), start: at });
+        search = at + raw.length;
+      });
+      values.forEach((item, index) => {
+        if (item.start < 0 || taken(params, file.name, item.start)) return;
+        const prev = index === 0 ? 0 : values[index - 1].value;
+        const next = index === values.length - 1 ? 1 : values[index + 1].value;
+        addUnderstood(params, {
+          key: "segment:" + (target || "times") + ":" + index + ":" + item.raw,
+          label: title + " 分段时间点 " + prettyRaw(item.raw),
+          value: item.value,
+          unit: "ratio",
+          role: "segment",
+          group: "segment",
+          min: Math.min(prev, item.value),
+          max: Math.max(next, item.value),
+          step: 0.01,
+          source: basename(file.name) + " · times [" + values.map((item) => item.raw).join(", ") + "]",
+          notes: "Motion times 按 0–1 写回，不越过相邻分段的原值。",
+          binding: { file: file.name, start: item.start, end: item.start + item.raw.length, original: item.raw, kind: "number" },
+        });
+      });
+    }
+  }
+
+  function skipMinified(text, index) {
+    const start = text.lastIndexOf("\n", index);
+    const end = text.indexOf("\n", index);
+    const line = text.slice(start < 0 ? 0 : start + 1, end < 0 ? text.length : end);
+    if (line.length < 4000) return false;
+    const spaces = (line.match(/\s/g) || []).length;
+    return spaces / line.length < 0.02;
+  }
+
+  function inComment(text, index) {
+    const lineStart = text.lastIndexOf("\n", index) + 1;
+    if (text.slice(lineStart, index).includes("//")) return true;
+    const recent = text.slice(Math.max(0, index - 6000), index);
+    const open = recent.lastIndexOf("/*");
+    const close = recent.lastIndexOf("*/");
+    return open >= 0 && open > close;
+  }
+
+  function inMarkupProse(text, index) {
+    if (!/<!doctype|<html\b/i.test(text.slice(0, 400))) return false;
+    const style = text.lastIndexOf("<style", index);
+    const script = text.lastIndexOf("<script", index);
+    const styleEnd = text.lastIndexOf("</style", index);
+    const scriptEnd = text.lastIndexOf("</script", index);
+    const inStyle = style > styleEnd;
+    const inScript = script > scriptEnd;
+    return !inStyle && !inScript;
+  }
+
+  function motionProp(before) {
+    const anim = before.lastIndexOf("animate(");
+    if (anim < 0 || before.length - anim > 420) return "";
+    const match = /animate\(\s*(?:this\.)?[A-Za-z_$][\w$]*\s*,\s*\{\s*([A-Za-z_$][\w$]*)/.exec(before.slice(anim, anim + 240));
+    if (!match) return "";
+    const prop = match[1];
+    if (/opacity/i.test(prop)) return "透明度";
+    if (/scale/i.test(prop)) return "缩放";
+    if (prop === "x" || prop === "y") return "位移";
+    if (/rotate/i.test(prop)) return "旋转";
+    return "";
+  }
+
+  function polishLabels(params, text) {
+    const popup = /弹窗|openPopup|closePopup|\bpopup\b/i.test(text);
+    for (const param of params) {
+      if (!param.group) param.group = inferGroup(param.key, param.type, param.spring);
+      if (param.role === "const" && param.type === "number" && /^(duration|DUR|DURATION)$/i.test(param.key)) {
+        const already = /[\u4e00-\u9fff]/.test(param.label) && param.label !== param.key;
+        if (!already) {
+          param.label = (popup && param.unit === "ms" ? "弹窗总时长 " : "总时长 ") + formatQty(param.value, param.unit);
+        }
+        param.group = "duration";
+      }
+      if (param.role === "const" && param.type === "easing" && !/缓动/.test(param.label)) {
+        param.label = param.key + " 缓动";
+        param.group = "easing";
+      }
+      if (/^omega$/i.test(param.key)) {
+        param.label = "弹簧频率 omega " + formatQty(param.value, "unitless");
+        param.group = "other";
+      }
+      if (param.role === "css-var") {
+        const body = String(param.key).replace(/^--/, "");
+        const stem = body.replace(/-(duration|delay|interval)$/i, "").replace(/-/g, " ");
+        const kind = /delay/i.test(body) ? "延迟" : "时长";
+        param.label = (stem || body) + " " + kind + " " + formatQty(param.value, param.unit);
+        param.group = /delay/i.test(body) ? "delay" : "duration";
+      }
+      if (param.role === "attribute" && param.label === param.key && /duration/i.test(param.key)) {
+        param.label = "时长 " + formatQty(param.value, param.unit);
+        param.group = "duration";
+      }
+    }
+    const easeCounts = new Map();
+    for (const param of params) {
+      if (param.type !== "easing" || !param.confirmed) continue;
+      easeCounts.set(param.label, (easeCounts.get(param.label) || 0) + 1);
+    }
+    for (const param of params) {
+      if (param.type === "easing" && param.confirmed && easeCounts.get(param.label) > 1 && Array.isArray(param.value)) {
+        param.label += " · " + param.value.map((value) => trimNum(value)).join(", ");
+      }
+    }
+  }
+
+  function isGeneratedId(id) {
+    if (!id) return false;
+    if (/^(?:paint|filter|clip|pattern|mask|stroke|linear|radial|image)\d/i.test(id)) return true;
+    if (/(?:_linear_|_radial_|_if_|_di_|_f_|_d_)/i.test(id)) return true;
+    return false;
+  }
+
+  function parseCompound(selector) {
+    const sel = String(selector || "").trim();
+    if (!sel || /[:@]/.test(sel)) return null;
+    const tagMatch = /^([a-zA-Z*][\w-]*)/.exec(sel);
+    const starts = sel[0] === "." || sel[0] === "#";
+    const tag = !starts && tagMatch ? tagMatch[1].toLowerCase() : "";
+    const id = ((/#([A-Za-z_][\w-]*)/.exec(sel) || [])[1]) || "";
+    const classes = [...sel.matchAll(/\.([A-Za-z_][\w-]*)/g)].map((match) => match[1]);
+    if (!id && !classes.length) return null;
+    return { tag, id, classes, specificity: (id ? 100 : 0) + classes.length * 10 + (tag ? 1 : 0) };
+  }
+
+  function compoundMatches(compound, el) {
+    if (!compound) return false;
+    if (compound.id && compound.id !== el.id) return false;
+    if (compound.tag && compound.tag !== "*" && compound.tag !== el.tag) return false;
+    return compound.classes.every((name) => el.classes.includes(name));
+  }
+
+  function cssNumber(value) {
+    const match = /^(-?(?:\d+\.\d+|\.\d+|\d+))(px)?$/.exec(String(value || "").trim());
+    if (!match) return null;
+    return { raw: match[1], value: Number(match[1]), unit: match[2] ? "px" : "unitless" };
+  }
+
+  function collectCssProps(file, ranges) {
+    const text = file.text;
+    const found = [];
+    const re = /(left|top|right|bottom|width|height|opacity|transform|background-image)\s*:\s*/g;
+    let match;
+    while ((match = re.exec(text))) {
+      if (hidden(file, match.index) || inRanges(match.index, ranges)) continue;
+      const selector = selectorBefore(text, match.index);
+      if (!usableSelector(selector)) continue;
+      const compounds = selector.split(",").map((part) => parseCompound(part.trim().split(/\s+/).pop())).filter(Boolean);
+      if (!compounds.length) continue;
+      const valueStart = match.index + match[0].length;
+      let valueEnd = valueStart;
+      let depth = 0;
+      while (valueEnd < text.length) {
+        const c = text[valueEnd];
+        if (c === "(") depth += 1;
+        else if (c === ")") depth = Math.max(0, depth - 1);
+        else if ((c === ";" || c === "}") && depth === 0) break;
+        valueEnd += 1;
+      }
+      found.push({
+        prop: match[1],
+        value: text.slice(valueStart, valueEnd).trim(),
+        valueStart,
+        valueEnd,
+        compounds,
+        index: match.index,
+      });
+      re.lastIndex = valueEnd;
+    }
+    return found;
+  }
+
+  function findAttr(tagText, names) {
+    for (const name of names) {
+      const re = new RegExp("(?:^|[\\s/])" + name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\s*=\\s*([\"'])([\\s\\S]*?)\\1", "i");
+      const match = re.exec(tagText);
+      if (!match) continue;
+      const valueIndex = match.index + match[0].lastIndexOf(match[2]);
+      return { value: match[2], valueIndex };
+    }
+    return null;
+  }
+
+  function discoverLayers(file) {
+    const text = file.text;
+    const ranges = [];
+    eachKeyframe(text, (kf) => { if (!hidden(file, kf.start)) ranges.push([kf.start, kf.end]); });
+    const rules = collectCssProps(file, ranges);
+    const layers = [];
+    const tagRe = /<([A-Za-z][\w:-]*)\b([^<>]*)>/g;
+    let match;
+    while ((match = tagRe.exec(text))) {
+      if (hidden(file, match.index)) continue;
+      const tag = match[1].toLowerCase();
+      if (/^fe[a-z]/.test(tag) || NOISE_TAGS.has(tag)) continue;
+      const tagText = match[0];
+      const idAttr = findAttr(tagText, ["id"]);
+      const id = idAttr ? idAttr.value : "";
+      if (tag === "clippath" && (!id || isGeneratedId(id))) continue;
+      const classAttr = findAttr(tagText, ["class"]);
+      const classes = classAttr ? classAttr.value.split(/\s+/).filter(Boolean) : [];
+      const isImage = tag === "img" || tag === "image";
+      const humanId = id && !isGeneratedId(id);
+      const humanClasses = classes.filter((name) => !isGeneratedId(name));
+      if (!isImage && !humanId && !humanClasses.length) continue;
+      const el = {
+        tag, id, classes, index: match.index, tagText,
+        x: null, y: null, opacity: null, width: null, height: null,
+        xAxis: "", yAxis: "", xUnit: "", yUnit: "",
+        bindings: {},
+      };
+      const styleAttr = findAttr(tagText, ["style"]);
+      const local = [];
+      if (styleAttr) {
+        const base = match.index + styleAttr.valueIndex;
+        local.push({ text: styleAttr.value, base });
+      }
+      applyPresentation(el, tagText, match.index);
+      applyStyleText(el, local);
+      const matched = rules.filter((rule) => rule.compounds.some((compound) => compoundMatches(compound, el)));
+      matched.sort((a, b) => {
+        const as = Math.max(...a.compounds.filter((compound) => compoundMatches(compound, el)).map((compound) => compound.specificity));
+        const bs = Math.max(...b.compounds.filter((compound) => compoundMatches(compound, el)).map((compound) => compound.specificity));
+        return as - bs || a.index - b.index;
+      });
+      for (const rule of matched) applyStyleText(el, [{ text: rule.prop + ":" + rule.value, base: rule.valueStart - (rule.prop.length + 1), map: rule }]);
+      if (styleAttr) applyStyleText(el, [{ text: styleAttr.value, base: match.index + styleAttr.valueIndex }]);
+      const image = imageBindingFor(el, tagText, match.index, file);
+      if (!isImage && !humanId && !humanClasses.length && !image) continue;
+      const label = humanId ? id : (humanClasses.join(" ") || (isImage ? "图片" : tag));
+      const selector = layerSelector(el);
+      layers.push({
+        id: "",
+        label,
+        kind: isImage ? (tag === "image" ? "svg-image" : "img") : tag,
+        selector,
+        file: file.name,
+        source: basename(file.name) + " · " + (humanId ? "#" + id : label),
+        positionModel: positionModel(el),
+        xAxis: el.xAxis || "",
+        yAxis: el.yAxis || "",
+        xUnit: el.xUnit || "",
+        yUnit: el.yUnit || "",
+        x: el.x,
+        y: el.y,
+        opacity: el.opacity,
+        width: el.width,
+        height: el.height,
+        imageKind: image ? image.imageKind : "",
+        imageSrc: image ? image.imageSrc : "",
+        animatedTransform: mentionsAnimation(text, el),
+        notes: layerNotes(el, image, text),
+        bindings: image ? { ...el.bindings, image: image.binding } : { ...el.bindings },
+        order: match.index,
+      });
+    }
+    return layers;
+  }
+
+  function layerSelector(el) {
+    if (el.id && /^[A-Za-z_][\w-]*$/.test(el.id) && !isGeneratedId(el.id)) return "#" + el.id;
+    const classes = el.classes.filter((name) => /^[A-Za-z_][\w-]*$/.test(name) && !isGeneratedId(name));
+    if (classes.length) return "." + classes.join(".");
+    if (el.id && /^[A-Za-z_][\w-]*$/.test(el.id)) return "#" + el.id;
+    if (el.id) return "[id=\"" + el.id.replace(/"/g, "") + "\"]";
+    return el.tag;
+  }
+
+  function positionModel(el) {
+    const axes = [el.xAxis, el.yAxis];
+    if (axes.some((axis) => axis === "left" || axis === "right" || axis === "top" || axis === "bottom")) return "css-offset";
+    if (axes.some((axis) => axis === "translate")) return "translate";
+    if (el.x != null || el.y != null) return "svg-xy";
+    return "none";
+  }
+
+  function applyPresentation(el, tagText, tagStart) {
+    for (const name of ["x", "y", "width", "height", "opacity"]) {
+      const attr = findAttr(tagText, [name]);
+      if (!attr) continue;
+      const parsed = cssNumber(attr.value);
+      if (!parsed) continue;
+      const start = tagStart + attr.valueIndex;
+      setLayerNumber(el, name, parsed, { fileStart: start, raw: parsed.raw }, name === "x" || name === "y" ? name : "");
+    }
+  }
+
+  function setLayerNumber(el, field, parsed, loc, axis) {
+    if (field === "width" || field === "height") {
+      if (!(parsed.value > 0)) return;
+    }
+    el[field] = parsed.value;
+    if (field === "x") { el.xAxis = axis || el.xAxis || "x"; el.xUnit = parsed.unit; }
+    if (field === "y") { el.yAxis = axis || el.yAxis || "y"; el.yUnit = parsed.unit; }
+    el.bindings[field] = { file: el.fileName, start: loc.fileStart, end: loc.fileStart + loc.raw.length, original: loc.raw, kind: parsed.unit === "px" ? "css-number" : "number" };
+    el._pendingFile = true;
+  }
+
+  function applyStyleText(el, chunks) {
+    for (const chunk of chunks) {
+      if (chunk.map) {
+        bindDecl(el, chunk.map.prop, chunk.map.value, chunk.map.valueStart);
+        continue;
+      }
+      const re = /(left|top|right|bottom|width|height|opacity|transform|background-image)\s*:\s*([^;]+)/g;
+      let match;
+      while ((match = re.exec(chunk.text))) {
+        const valueStart = chunk.base + match.index + match[0].length - match[2].length;
+        bindDecl(el, match[1], match[2].trim(), valueStart);
+      }
+    }
+  }
+
+  function bindDecl(el, prop, value, valueStart) {
+    if (prop === "transform") {
+      const translated = /translate\(\s*(-?(?:\d+\.\d+|\.\d+|\d+))(px)?\s*(?:,|\s)\s*(-?(?:\d+\.\d+|\.\d+|\d+))(px)?\s*\)/.exec(value);
+      if (!translated) return;
+      const xRel = translated[0].indexOf(translated[1]);
+      const yRel = translated[0].indexOf(translated[3], xRel + translated[1].length);
+      const xAt = valueStart + translated.index + xRel;
+      const yAt = valueStart + translated.index + yRel;
+      setLayerNumber(el, "x", { raw: translated[1], value: Number(translated[1]), unit: translated[2] ? "px" : "unitless" }, { fileStart: xAt, raw: translated[1] }, "translate");
+      setLayerNumber(el, "y", { raw: translated[3], value: Number(translated[3]), unit: translated[4] ? "px" : "unitless" }, { fileStart: yAt, raw: translated[3] }, "translate");
+      return;
+    }
+    if (prop === "background-image") {
+      const url = /url\(\s*(['"]?)([^"')]+)\1\s*\)/.exec(value);
+      if (!url) return;
+      const start = valueStart + url.index + url[0].indexOf(url[2]);
+      el._background = { value: url[2], start, end: start + url[2].length };
+      return;
+    }
+    const parsed = cssNumber(value);
+    if (!parsed) return;
+    const at = valueStart + value.indexOf(parsed.raw);
+    if (at < valueStart) return;
+    const field = prop === "left" || prop === "right" ? "x" : prop === "top" || prop === "bottom" ? "y" : prop;
+    if (field !== "x" && field !== "y" && field !== "width" && field !== "height" && field !== "opacity") return;
+    setLayerNumber(el, field, parsed, { fileStart: at, raw: parsed.raw }, prop);
+  }
+
+  function imageBindingFor(el, tagText, tagStart, file) {
+    const names = el.tag === "image" ? ["href", "xlink:href"] : ["src"];
+    const attr = el.tag === "img" || el.tag === "image" ? findAttr(tagText, names) : null;
+    if (attr) {
+      const start = tagStart + attr.valueIndex;
+      const data = attr.value.startsWith("data:");
+      return {
+        imageKind: el.tag === "image" ? "svg-image" : "img",
+        imageSrc: data ? "" : attr.value,
+        binding: {
+          file: file.name,
+          start,
+          end: start + attr.value.length,
+          original: data ? "data:" : attr.value,
+          kind: data ? "image-data" : "image-file",
+        },
+      };
+    }
+    if (el._background) {
+      const data = el._background.value.startsWith("data:");
+      return {
+        imageKind: "background",
+        imageSrc: data ? "" : el._background.value,
+        binding: {
+          file: file.name,
+          start: el._background.start,
+          end: el._background.end,
+          original: data ? "data:" : el._background.value,
+          kind: data ? "image-data" : "image-file",
+        },
+      };
+    }
+    return null;
+  }
+
+  function mentionsAnimation(text, el) {
+    const tokens = [el.id, ...el.classes].filter((token) => token && token.length > 1 && !isGeneratedId(token));
+    return tokens.some((token) => {
+      const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const near = new RegExp("(?:\\.|#)" + escaped + "\\b[\\s\\S]{0,80}animation\\s*:|animation\\s*:[^;]{0,120}\\b" + escaped + "\\b|animate\\([^\\n]{0,180}\\b" + escaped + "\\b");
+      return near.test(text);
+    });
+  }
+
+  function layerNotes(el, image, text) {
+    const notes = [];
+    const positioned = el.x != null || el.y != null;
+    if (!positioned && mentionsAnimation(text, el)) notes.push("没有单独的 x/y。位置由动画驱动，这里不新增位移。");
+    else if (positioned && mentionsAnimation(text, el)) notes.push("改的是源码里的基础位置。动画如果接着写 transform，预览里可能会跳。");
+    if (el.xAxis === "right" || el.yAxis === "bottom") notes.push("数值沿用原来的 " + [el.xAxis, el.yAxis].filter((axis) => axis === "right" || axis === "bottom").join(" / ") + "，不是 left/top。");
+    if (image && image.binding.kind === "image-data") notes.push("现在是内嵌 data URI，可以换成同目录的图片文件。");
+    return notes.join(" ");
+  }
+
+  function finishLayers(layers) {
+    const ranked = layers.map((layer, index) => ({ layer, index, score: (layer.imageKind ? 5 : 0) + (layer.selector.startsWith("#") ? 4 : 0) + (layer.x != null || layer.y != null ? 3 : 0) }));
+    ranked.sort((a, b) => b.score - a.score || a.index - b.index);
+    const kept = ranked.slice(0, 120).map((item) => item.layer).sort((a, b) => a.order - b.order);
+    const seen = new Map();
+    for (const layer of kept) {
+      const count = seen.get(layer.file + " " + layer.selector) || 0;
+      seen.set(layer.file + " " + layer.selector, count + 1);
+      layer.matchIndex = count;
+      layer.id = basename(layer.file) + ":" + layer.selector + ":" + count;
+      for (const binding of Object.values(layer.bindings)) {
+        if (binding) binding.file = layer.file;
+      }
+      delete layer.order;
+    }
+    return { layers: kept, truncated: layers.length > kept.length };
+  }
+
+  function collectNotices(text, extra, params) {
     const notices = extra.slice();
-    if (/\btimes\s*:\s*\[/.test(text)) notices.push("发现 times 数组。这些比例点只作备注，不改写。");
-    if (/duration\s*\*\s*[0-9.]+|\b[A-Za-z]\s*\*\s*0?\.\d+/.test(text)) notices.push("发现 duration * 0.7 这类比例表达式。只作备注，不改写。");
-    if (/@keyframes\b/.test(text) && /%/.test(text)) notices.push("发现 CSS 关键帧百分比。百分比不改写，只改已确认的时长或变量。");
+    const list = params || [];
+    if (list.some((param) => param.group === "segment" && param.unit === "ratio")) notices.push("times 数组已列成分段时间点，可按 0–1 修改，写回时保持递增。");
+    else if (/\btimes\s*:\s*\[/.test(text)) notices.push("发现 times 数组，但里面不是纯数字。只作备注，不改写。");
+    if (/duration\s*\*\s*[0-9.]+|\b[A-Za-z_$][\w$]*\s*\*\s*0?\.\d+/.test(text) || /duration\s*=\s*[\d.]+\s*\*/.test(text)) notices.push("发现 duration * 0.7 这类比例表达式。只作备注，不改写。");
+    if (list.some((param) => param.unit === "percent")) notices.push("CSS 关键帧百分比已列成分段时间点，可按 0–100 修改，写回时保持递增。");
+    else if (/@keyframes\b/.test(text) && /\d%/.test(text)) notices.push("发现 CSS 关键帧百分比，但没有解析成可写回的分段。");
     if (/setAttribute\(\s*["']d["']|morph|mix\(/.test(text) && /<path\b|\sd="M/.test(text)) notices.push("发现路径 d 或形变插值。几何不改写。");
     if (containsLottie(text)) notices.push("含 Lottie，本轮不调。Lottie / dotLottie 数据不会被修改。");
+    if (list.some((param) => /^omega$/i.test(param.key))) notices.push("逐帧弹簧只改有名字的常量（omega）。写在表达式里的数字、路径插帧和 data URI 不拆。");
     return [...new Set(notices)];
   }
 
@@ -707,9 +1818,11 @@
     if (readOnlyShell && !engines.includes("iframe-srcdoc")) engines.push("iframe-srcdoc");
     const params = [];
     const notices = [];
+    let layers = [];
     if (!readOnlyShell) {
       for (const file of scanned) {
         if (file.role === "vendor") continue;
+        attachIgnored(file);
         scanMotionValues(file, params, controls);
         scanAttributes(file, params, controls);
         scanCSSVars(file, params);
@@ -727,6 +1840,7 @@
             max: control.max,
             step: control.step,
             role: "attribute",
+            group: inferGroup(control.attribute, "number", control.attribute === "bounce" ? "motion" : null),
             source: "目录声明的属性。当前文件里还没有可写回的字面量，预览会用 setAttribute。",
             confirmed: true,
             spring: control.attribute === "bounce" ? "motion" : null,
@@ -734,7 +1848,21 @@
           }));
         }
       }
-      for (const file of scanned) scanCandidates(file, params);
+      for (const file of scanned) {
+        if (file.role === "vendor") continue;
+        if (!file.ignored) attachIgnored(file);
+        scanStyleMotion(file, params);
+        scanScriptMotion(file, params, payload.name || "");
+      }
+      polishLabels(params, joined);
+      const found = [];
+      for (const file of scanned) {
+        if (file.role === "vendor") continue;
+        found.push(...discoverLayers(file));
+      }
+      const finished = finishLayers(found);
+      layers = finished.layers;
+      if (finished.truncated) notices.push("图层较多，只列出前 120 个。滤镜、渐变和自动生成的 id 没有列入。");
     }
     if (payload.catalogDuration != null) {
       const ms = params.find((param) => param.unit === "ms" && param.confirmed && Math.abs(param.value - payload.catalogDuration * 1000) < 1.01);
@@ -743,8 +1871,11 @@
         notices.push("目录 duration 记为 " + payload.catalogDuration + "（秒），源码常量是 " + ms.value + " 毫秒。两者不是同一单位，界面保持毫秒。");
       }
     }
-    if (!engines.length) notices.push("没有识别出已知引擎。下面的字面量只供核对，确认前不会写回文件。");
-    else if (!params.some((param) => param.confirmed)) notices.push("引擎已识别，但没有高置信参数。未确认字面量需要勾选后才写回。");
+    if (!engines.length && !params.some((param) => param.confirmed)) notices.push("没有识别出已知引擎。对不上上下文的字面量需要勾选后才写回。");
+    else if (!params.some((param) => param.confirmed)) notices.push("引擎已识别，但没有能对上上下文的参数。未定位字面量需要勾选后才写回。");
+    if (engines.includes("raf") && !params.some((param) => param.confirmed && (param.group === "duration" || param.group === "easing" || /^omega$/i.test(param.key)))) {
+      notices.push("这是逐帧动画。没有找到可单独写回的时长或缓动；压缩脚本和 data URI 不拆。");
+    }
     const primaryEngine = engines.find((item) => item !== "lottie" && item !== "raf") || engines[0] || "unrecognized";
     return {
       id: payload.id || basename((files[0] && files[0].name) || "item"),
@@ -754,12 +1885,13 @@
       engineLabels: (engines.length ? engines : ["unrecognized"]).map(engineLabel),
       motionVersion: payload.motionVersion || "",
       sourceFiles: files.map((file) => file.name),
-      unitsNote: "每个参数自带单位：s 秒、ms 毫秒、s-css 是 CSS 的 5.6s 这种写法、cubic-bezier、unitless。3900 毫秒和 2.60 秒不会被当成同一个数。",
+      unitsNote: "每个参数自带单位：秒、毫秒、CSS 的 5.6s、百分比、0–1 分段、cubic-bezier。3900 毫秒和 2.60 秒不会被当成同一个数。",
       readOnly: !!readOnlyShell,
-      readOnlyReason: readOnlyShell ? "这是 iframe / srcdoc 外壳。可以预览，本轮不改写内部文档。" : "",
+      readOnlyReason: readOnlyShell ? "这是 iframe / srcdoc 外壳。可以预览，本轮不改写内部文档，也不列出图层。" : "",
       containsLottie: lottie,
-      notices: collectNotices(joined, notices),
+      notices: collectNotices(joined, notices, params),
       params,
+      layers,
     };
   }
 
@@ -776,6 +1908,49 @@
     return body;
   }
 
+  function sameNumber(original, value) {
+    const n = Number(String(original).trim());
+    return Number.isFinite(n) && Number.isFinite(Number(value)) && Math.abs(n - Number(value)) < 1e-6;
+  }
+
+  function easingUnchanged(original, values) {
+    const found = String(original).match(/-?(?:\d+\.\d+|\.\d+|\d+)/g) || [];
+    if (!Array.isArray(values) || found.length < values.length) return false;
+    return values.every((value, index) => Math.abs(Number(found[index]) - Number(value)) < 1e-6);
+  }
+
+  function replacementFor(param, binding) {
+    if (param.type === "easing") {
+      const values = Array.isArray(param.value) ? param.value : [];
+      if (binding.kind === "easing-keyword") {
+        const canon = EASE_KEYWORDS[binding.original];
+        if (canon && values.length === 4 && canon.every((value, index) => Math.abs(value - Number(values[index])) < 1e-6)) return binding.original;
+        return "cubic-bezier(" + values.map((value) => trimNum(value)).join(", ") + ")";
+      }
+      if (easingUnchanged(binding.original, values)) return binding.original;
+      return formatEasing(binding.original, values);
+    }
+    let value = Number(param.value);
+    if (param.group === "segment") {
+      if (param.min != null) value = Math.max(Number(param.min), value);
+      if (param.max != null) value = Math.min(Number(param.max), value);
+    }
+    if (sameNumber(binding.original, value)) return binding.original;
+    return formatNumber(binding.original, value);
+  }
+
+  function pushEdit(byFile, binding, replacement, mode) {
+    if (!binding || replacement == null) return;
+    if (!byFile.has(binding.file)) byFile.set(binding.file, []);
+    byFile.get(binding.file).push({
+      start: binding.start,
+      end: binding.end,
+      replacement,
+      original: binding.original,
+      mode: mode || "exact",
+    });
+  }
+
   function applyEdits(payload) {
     const analysis = payload.analysis;
     if (!analysis || analysis.readOnly) return { files: payload.files.map((file) => ({ name: file.name, text: file.text })), refused: analysis && analysis.readOnlyReason };
@@ -783,15 +1958,23 @@
     for (const param of analysis.params || []) {
       if (param.role === "literal-candidate" && !param.confirmed) continue;
       if (!param.bindings || !param.bindings.length) continue;
-      for (const binding of param.bindings) {
-        if (!byFile.has(binding.file)) byFile.set(binding.file, []);
-        let replacement;
-        if (param.type === "easing") {
-          replacement = formatEasing(binding.original, param.value);
-        } else {
-          replacement = formatNumber(binding.original, param.value);
-        }
-        byFile.get(binding.file).push({ start: binding.start, end: binding.end, replacement, original: binding.original });
+      for (const binding of param.bindings) pushEdit(byFile, binding, replacementFor(param, binding), "exact");
+    }
+    for (const layer of analysis.layers || []) {
+      const bindings = layer.bindings || {};
+      for (const field of ["x", "y", "opacity", "width", "height"]) {
+        const binding = bindings[field];
+        const value = layer[field];
+        if (!binding || value == null || !Number.isFinite(Number(value))) continue;
+        pushEdit(byFile, binding, sameNumber(binding.original, value) ? binding.original : formatNumber(binding.original, value), "exact");
+      }
+      const image = bindings.image;
+      const next = layer.imageSrc || "";
+      if (!image || !next || /[\n\r"'()]/.test(next)) continue;
+      if (image.kind === "image-data") {
+        if (!next.startsWith("data:")) pushEdit(byFile, image, next, "data");
+      } else if (next !== image.original) {
+        pushEdit(byFile, image, next, "exact");
       }
     }
     const output = [];
@@ -806,7 +1989,10 @@
       for (const edit of edits) {
         if (used.some(([start, end]) => !(edit.end <= start || edit.start >= end))) continue;
         const slice = text.slice(edit.start, edit.end);
-        if (slice !== edit.original) continue;
+        if (edit.mode === "data") {
+          if (!slice.startsWith("data:")) continue;
+        } else if (slice !== edit.original) continue;
+        if (edit.replacement === slice) continue;
         text = text.slice(0, edit.start) + edit.replacement + text.slice(edit.end);
         used.push([edit.start, edit.end]);
       }
@@ -838,9 +2024,30 @@
         max: param.max,
         step: param.step,
         role: param.role,
+        group: param.group || "",
         source: param.source,
         notes: param.notes,
         spring: param.spring,
+      })),
+      layers: (analysis.layers || []).map((layer) => ({
+        id: layer.id,
+        label: layer.label,
+        kind: layer.kind,
+        selector: layer.selector,
+        file: layer.file,
+        source: layer.source,
+        positionModel: layer.positionModel,
+        xAxis: layer.xAxis,
+        yAxis: layer.yAxis,
+        x: layer.x,
+        y: layer.y,
+        opacity: layer.opacity,
+        width: layer.width,
+        height: layer.height,
+        imageKind: layer.imageKind || "",
+        imageSrc: layer.imageSrc || "",
+        notes: layer.notes || "",
+        animatedTransform: !!layer.animatedTransform,
       })),
     };
   }
@@ -894,6 +2101,8 @@
     const tag = payload.tag || "";
     const lines = ["(function(){", "const payload = " + JSON.stringify({
       tag,
+      selectedLayerId: payload.selectedLayerId || payload.selectedLayerID || "",
+      layers: (analysis.layers || []).map((layer) => ({ id: layer.id, selector: layer.selector, matchIndex: layer.matchIndex || 0 })),
       params: (analysis.params || []).filter((param) => param.confirmed).map((param) => ({
         key: param.key,
         role: param.role,
@@ -954,6 +2163,52 @@ if (window.chestMotion && typeof window.chestMotion.seek === "function") {
 if (window.__motionController && typeof window.__motionController.replay === "function") {
   try { window.__motionController.replay(); } catch (error) {}
 }
+function tunerWalk(root, visit) {
+  if (!root || !root.querySelectorAll) return;
+  visit(root);
+  root.querySelectorAll("*").forEach((node) => { if (node.shadowRoot) tunerWalk(node.shadowRoot, visit); });
+}
+function tunerStamp() {
+  const groups = {};
+  (payload.layers || []).forEach((layer) => {
+    if (!layer || !layer.selector) return;
+    (groups[layer.selector] ||= []).push(layer);
+  });
+  tunerWalk(document, (root) => {
+    Object.keys(groups).forEach((selector) => {
+      let nodes = [];
+      try { nodes = [...root.querySelectorAll(selector)]; } catch (error) { return; }
+      const items = groups[selector];
+      if (items.length === 1) nodes.forEach((node) => node.setAttribute("data-tuner-layer", items[0].id));
+      else items.forEach((item) => { const node = nodes[item.matchIndex || 0]; if (node) node.setAttribute("data-tuner-layer", item.id); });
+    });
+  });
+}
+function tunerPaint(id) {
+  tunerWalk(document, (root) => {
+    root.querySelectorAll("[data-tuner-layer]").forEach((node) => {
+      const on = id && node.getAttribute("data-tuner-layer") === id;
+      node.style.outline = on ? "2px solid #ffb703" : "";
+      node.style.outlineOffset = on ? "2px" : "";
+    });
+  });
+}
+window.__tunerSelect = (id) => { tunerStamp(); tunerPaint(id || ""); };
+if (!window.__tunerLayerReady) {
+  window.__tunerLayerReady = true;
+  document.addEventListener("click", (event) => {
+    const path = event.composedPath ? event.composedPath() : [];
+    for (const node of path) {
+      if (node && node.getAttribute && node.getAttribute("data-tuner-layer")) {
+        const picked = node.getAttribute("data-tuner-layer");
+        window.__tunerSelect(picked);
+        try { window.webkit.messageHandlers.tunerLayer.postMessage(picked); } catch (error) {}
+        break;
+      }
+    }
+  }, true);
+}
+window.__tunerSelect(payload.selectedLayerId || "");
 `;
   }
 

@@ -220,8 +220,8 @@ const gift = TunerCore.analyzeItem({
 });
 const giftDuration = param(gift, "duration", "attribute");
 check("gift attribute", giftDuration && giftDuration.value === 0.48 && giftDuration.unit === "s");
-const curves = gift.params.filter((item) => item.role === "literal-candidate" && item.type === "easing");
-check("curves unconfirmed", curves.length > 0 && curves.every((item) => item.confirmed === false));
+const curves = gift.params.filter((item) => item.type === "easing" && item.confirmed);
+check("gift curves labeled", curves.length > 0 && curves.every((item) => /缓动/.test(item.label) && !String(item.key).startsWith("ease@")), curves.map((item) => item.label).slice(0, 4).join(" | "));
 const before = read("gift.html");
 const giftEdited = TunerCore.applyEdits({ analysis: gift, files: [{ name: "gift.html", role: "html", text: before }] }).files[0].text;
 check("curves not written", giftEdited === before);
@@ -275,7 +275,148 @@ const shell = TunerCore.analyzeItem({
   name: "外壳",
   files: [{ name: "relic.html", role: "html", text: '<!doctype html><body><iframe data-srcdoc="' + "x".repeat(3000) + '"></iframe></body>' }],
 });
-check("inline shell", shell.readOnly === true && shell.params.length === 0);
+check("inline shell", shell.readOnly === true && shell.params.length === 0 && shell.layers.length === 0);
+
+console.log("labels, css, segments, layers");
+const sample = TunerCore.analyzeItem({
+  id: "sample-popup",
+  name: "碰杯弹窗",
+  catalogDuration: 3.9,
+  files: [{
+    name: "sample.html",
+    role: "html",
+    text: `<!doctype html><style>
+.s2{right:5px;top:19px;animation-delay:1.1s}
+.paid-halo{animation:paid-breathe 3.6s ease-in-out infinite}
+.playing .arrow{animation:nudge .58s both}
+@keyframes nudge{0%{transform:translateX(0);animation-timing-function:cubic-bezier(.4,0,.7,1)}18%{transform:translateX(1px);animation-timing-function:cubic-bezier(.16,1,.3,1)}100%{transform:translateX(0)}}
+.filter{filter:none}
+</style>
+<svg id="gem-card" width="67" height="70">
+  <filter id="filter17_if_6984_39930"></filter>
+  <linearGradient id="paint24_linear_6984_39930"></linearGradient>
+  <clipPath id="home-fill"><rect class="reveal" width="24" height="24"/></clipPath>
+  <image id="image0_7_164065" width="10" height="10" href="data:image/png;base64,${"A".repeat(80)}"/>
+</svg>
+<i class="paid-spark s2"></i>
+<img class="hand left" alt="" src="">
+<script>
+const duration=3900;
+function openPopup(){}
+const leftFrames=[
+{offset:.22,transform:'translate(3px,-1px)',easing:'cubic-bezier(.16,.8,.24,1)'}
+];
+animate(this.house, { y: 1 }, { times: [0, 0.2, 1], ease: [0.22, 1, 0.36, 1] });
+animate(node, { x: 1 }, { duration: DUR * 0.7 });
+function unnamed(){ return { duration: 0.33 }; }
+</script>`,
+  }, {
+    name: "vendor-inline.html",
+    role: "html",
+    text: "<!doctype html><script>/* @license */\nvar lo={\"motion-reveal\":\"x\"};" + "function applyToOptions(e){e.duration=800;e.ease=[0.1,0.2,0.3,0.4];}".repeat(80) + "\nfunction defineWidget(animate){ const DURATION = 1.25; }\n</script>",
+  }],
+});
+const breathe = sample.params.find((item) => item.label === "paid-breathe 时长 3.6 秒");
+const delay = sample.params.find((item) => item.label === "s2 动画延迟 1.1 秒");
+const nudge = sample.params.find((item) => item.label === "nudge 时长 0.58 秒");
+const nudgeEase = sample.params.find((item) => item.label === "nudge 缓动 · 18%");
+const nudgeStop = sample.params.find((item) => item.label === "nudge 分段时间点 18%");
+const popup = sample.params.find((item) => item.label === "弹窗总时长 3900 毫秒");
+const cup = sample.params.find((item) => item.label === "左杯缓动 · offset 0.22");
+const houseEase = sample.params.find((item) => item.label === "房屋缓动" || item.label.startsWith("房屋"));
+const houseStop = sample.params.find((item) => item.group === "segment" && item.value === 0.2);
+const anon = sample.params.find((item) => item.value === 0.33 && item.role === "literal-candidate");
+check("paid-breathe labeled", breathe && breathe.confirmed && breathe.unit === "s-css" && breathe.group === "duration", breathe && breathe.label);
+check("s2 delay labeled", delay && delay.confirmed && delay.value === 1.1 && delay.group === "delay");
+check("nudge duration", nudge && nudge.confirmed && nudge.value === 0.58);
+check("nudge easing", nudgeEase && nudgeEase.confirmed && nudgeEase.type === "easing");
+check("nudge segment", nudgeStop && nudgeStop.unit === "percent" && nudgeStop.min === 0 && nudgeStop.max === 100);
+check("popup duration label", popup && popup.unit === "ms" && popup.confirmed);
+check("left cup ease", cup && cup.confirmed && cup.value.join(",") === "0.16,0.8,0.24,1");
+check("house ease or segment", !!houseEase && !!houseStop);
+check("ratio not a param", !sample.params.some((item) => item.value === 0.7 && item.group === "duration"));
+check("anonymous stays candidate", anon && anon.confirmed === false);
+check("vendor 800 skipped", !sample.params.some((item) => item.value === 800));
+check("widget const kept", sample.params.some((item) => item.value === 1.25 && item.confirmed));
+const gem = sample.layers.find((layer) => layer.label === "gem-card");
+const noise = sample.layers.find((layer) => /filter17|paint24/.test(layer.label + layer.selector));
+const fill = sample.layers.find((layer) => layer.selector === "#home-fill");
+const spark = sample.layers.find((layer) => layer.selector === ".paid-spark.s2");
+const picture = sample.layers.find((layer) => layer.imageKind === "svg-image");
+check("gem size", gem && gem.width === 67 && gem.height === 70);
+check("noise filtered", !noise);
+check("home-fill kept", !!fill);
+check("spark position", spark && spark.x === 5 && spark.xAxis === "right" && spark.y === 19 && spark.yAxis === "top", JSON.stringify(spark && { x: spark.x, xAxis: spark.xAxis, y: spark.y }));
+check("image binding", picture && picture.bindings.image.kind === "image-data" && picture.imageSrc === "");
+spark.x = 9;
+nudge.value = 0.7;
+anon.value = 9;
+picture.imageSrc = "./gem.png";
+houseStop.value = 5;
+const sampleHTML = `<!doctype html><style>
+.s2{right:5px;top:19px;animation-delay:1.1s}
+.paid-halo{animation:paid-breathe 3.6s ease-in-out infinite}
+.playing .arrow{animation:nudge .58s both}
+@keyframes nudge{0%{transform:translateX(0);animation-timing-function:cubic-bezier(.4,0,.7,1)}18%{transform:translateX(1px);animation-timing-function:cubic-bezier(.16,1,.3,1)}100%{transform:translateX(0)}}
+.filter{filter:none}
+</style>
+<svg id="gem-card" width="67" height="70">
+  <filter id="filter17_if_6984_39930"></filter>
+  <linearGradient id="paint24_linear_6984_39930"></linearGradient>
+  <clipPath id="home-fill"><rect class="reveal" width="24" height="24"/></clipPath>
+  <image id="image0_7_164065" width="10" height="10" href="data:image/png;base64,${"A".repeat(80)}"/>
+</svg>
+<i class="paid-spark s2"></i>
+<img class="hand left" alt="" src="">
+<script>
+const duration=3900;
+function openPopup(){}
+const leftFrames=[
+{offset:.22,transform:'translate(3px,-1px)',easing:'cubic-bezier(.16,.8,.24,1)'}
+];
+animate(this.house, { y: 1 }, { times: [0, 0.2, 1], ease: [0.22, 1, 0.36, 1] });
+animate(node, { x: 1 }, { duration: DUR * 0.7 });
+function unnamed(){ return { duration: 0.33 }; }
+</script>`;
+const written = TunerCore.applyEdits({
+  analysis: sample,
+  files: [{ name: "sample.html", role: "html", text: sampleHTML }, { name: "vendor-inline.html", role: "html", text: "ignored" }],
+}).files[0].text;
+check("spark x written", written.includes("right:9px") && !written.includes("right:5px"));
+check("nudge written", written.includes("nudge .70s") || written.includes("nudge .7s"));
+check("candidate not written", written.includes("duration: 0.33") || written.includes("duration:0.33"));
+check("image replaced", written.includes('href="./gem.png"') && !written.includes("base64," + "A".repeat(20)));
+check("segment clamped", written.includes("0.2") === false || written.includes("times: [0, 1, 1]") || written.includes("times: [0, 1.00, 1]") || /times:\s*\[0,\s*1[,.]/.test(written), written.match(/times:\s*\[[^\]]+\]/)?.[0]);
+check("ratio expression kept", written.includes("DUR * 0.7"));
+const reopened = TunerCore.analyzeItem({ id: "sample-popup", name: "碰杯弹窗", files: [{ name: "sample.html", role: "html", text: written }] });
+const sparkAgain = reopened.layers.find((layer) => layer.selector === ".paid-spark.s2");
+const pictureAgain = reopened.layers.find((layer) => layer.imageKind === "svg-image");
+check("reopen position", sparkAgain && sparkAgain.x === 9);
+check("reopen image", pictureAgain && pictureAgain.imageSrc === "./gem.png");
+
+if (live) {
+  const paid = TunerCore.analyzeItem({ id: "sipplay-paid-reward", name: "付费权益奖励", files: [{ name: "paid.html", role: "html", text: read("paid.html") }] });
+  check("live paid breathe", paid.params.some((item) => item.label === "paid-breathe 时长 3.6 秒" && item.confirmed));
+  check("live paid delay", paid.params.some((item) => item.label === "s2 动画延迟 1.1 秒" && item.value === 1.1));
+  check("live paid gem", paid.layers.some((layer) => layer.selector === "#gem-card"));
+  const arrow = TunerCore.analyzeItem({ id: "sipplay-image-arrow-toggle", name: "图片箭头", files: [{ name: "image-arrow.html", role: "html", text: read("image-arrow.html") }] });
+  check("live nudge", arrow.params.some((item) => item.label === "nudge 时长 0.58 秒" && item.confirmed));
+  const autoItem = TunerCore.analyzeItem({ id: "sipplay-auto-photos", name: "Auto Photos", files: [{ name: "auto.html", role: "html", text: read("auto.html") }] });
+  check("live guide label", autoItem.params.some((item) => item.label === "guide 时长 5.6 秒"));
+  check("live fade", autoItem.params.some((item) => item.label === "淡出时长 100 毫秒") && autoItem.params.some((item) => item.label === "淡入时长 120 毫秒"));
+  const ice = TunerCore.analyzeItem({ id: "sipplay-ice-hockey-button-lite", name: "Ice Hockey", files: [{ name: "ice.html", role: "html", text: read("ice.html") }] });
+  check("live omega", ice.params.some((item) => item.key === "omega" && item.value === 20 && /omega/.test(item.label)));
+  check("live ice limit", ice.notices.some((note) => note.includes("data URI") || note.includes("omega")));
+  const pin = TunerCore.analyzeItem({
+    id: "sipplay-pin-toggle-v2",
+    name: "图钉",
+    files: [{ name: "pin.html", role: "html", text: read("pin-v2.html") }, { name: "pin.js", role: "script", text: read("pin-v2.js") }],
+  });
+  check("live pin no vendor duration", !pin.params.some((item) => item.value === 800 || item.value === 300));
+  const cheersLive = TunerCore.analyzeItem({ id: "sipplay-cheers-popup", name: "碰杯", catalogDuration: 3.9, files: [{ name: "cheers.html", role: "html", text: read("cheers.html") }] });
+  check("live popup label", cheersLive.params.some((item) => item.label === "弹窗总时长 3900 毫秒"));
+  check("live left cup", cheersLive.params.some((item) => item.label === "左杯缓动 · offset 0.22" && item.confirmed));
+}
 
 console.log(failed ? "\n" + failed + " failed" : "\nall passed");
 process.exit(failed ? 1 : 0);

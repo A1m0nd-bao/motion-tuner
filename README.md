@@ -51,20 +51,28 @@ node tools/test-core.mjs
 
 也可以用「文件 → 打开 HTML…」。如果旁边有名称对应的脚本（例如 `plus-arrow.html` 和 `plus-arrow-toggle.js`），会当成同一个条目。
 
-改一个数之后，中间的预览会更新。自定义元素走 `setAttribute`，CSS 变量写到预览根上，顶层常量会重写一份临时页面再加载。存储或存储为才写磁盘：原来的 HTML / JS，外加同目录的 `params.json`。不会上传回站点。
+改一个数之后，中间的预览会更新。自定义元素走 `setAttribute`，CSS 变量写到预览根上，顶层常量、CSS 动画和写得明白的字面量会重写一份临时页面再加载。存储或存储为才写磁盘：原来的 HTML / JS，外加同目录的 `params.json`。不会上传回站点。
+
+右侧按意思分组：时长、延迟、交错、缓动、分段时间点。能从动画名、选择器、变量名或关键帧读出来的数直接可改，不用再勾选。只有周围实在对不上的字面量才留在「未定位字面量」，勾选后才写回。
+
+时长会写清单位，例如「弹窗总时长 3900 毫秒」「paid-breathe 时长 3.6 秒」「s2 动画延迟 1.1 秒」。缓动是四个数。分段时间点里，Motion 的 `times` 用 0–1，CSS 关键帧用 0–100%，改的时候保持原来的先后顺序。
+
+再往下是「图层」。名单来自源码里的 HTML / SVG，滤镜、渐变和 `paint24_linear_…` 这种生成 id 不列。点一层，预览里会描边；在预览里点这个元素，也会选中同一层。x/y 按元素原来的写法改：SVG 的 x/y、`translate`，或 CSS 的 left/top/right/bottom。动画如果接着改 transform，预览里可能会跳，备注里会写。选中的 `<img>`、SVG `<image>` 或 `background-image` 可以用「替换图片」换成同目录的文件，data URI 也会换成相对路径。宽、高和不透明度只在源码里本来就有一个简单数字时才出现。
+
+这些改动和参数一样，存储后写回原来的 HTML / JS，并记在 `params.json`。再次打开还会在。
 
 预览页面里的 Motion 运行时从 jsDelivr 加载，本机需要能访问外网。已经随条目下载的 `vendor` 脚本则在本地打开，不会改写。
 
 ## 第一版不做什么
 
 - 不编辑 Lottie、dotLottie、After Effects。HTML 里如果嵌了 lottie-web，会标「含 Lottie，本轮不调」。
-- 不改 `duration * 0.7`、`times` 数组、CSS 关键帧百分比。这些只出现在备注里。
-- 不改路径 `d` 和形变端点。
+- 不改 `duration * 0.7` 这种比例表达式，也不改路径 `d` 和形变端点。
+- 不拆 vendor 包，也不拆 base64。`ice-hockey-button-lite` 是压缩过的逐帧脚本加大段 data URI，只露出有名字的常量（`omega`）。写死在表达式里的 `20`、路径插帧不改。
 - 不把结果导出成 React 组件。导出的还是原来的 HTML 和/或 JS，加上 `params.json`。
-- 不是完整的时间线或曲线工作室。缓动只提供四个数（cubic-bezier 或 Motion ease 数组）和一条小曲线。
+- 不是完整的时间线、曲线工作室或网页编辑器。缓动只提供四个数和一条小曲线。图层只改已有的 x/y、简单宽高、不透明度和图片地址。
 - 时长单位不混用。`3900` 毫秒、`2.60` 秒、CSS 的 `5.6s` 各自标注。
 - Motion 弹簧是 `bounce` + `duration`。ticket-tear 那种自定义弹簧是 `stiffness` / `damping` / `mass`。两套控件分开。
-- `relic-journey` 是 iframe / srcdoc 外壳，只打开预览，不改写内部文档。
-- 扫到的 `duration: 0.56` 或 `cubic-bezier(...)` 先放在「未确认字面量」。勾选之后才会写回。
+- `relic-journey` 是 iframe / srcdoc 外壳，只打开预览，不改写内部文档，也不编造图层。
+- 对不上上下文的 `duration: 0.33` 仍放在「未定位字面量」。勾选之后才会写回。
 
-`params.json` 里每个参数有 `key`、`label`、`value`、`unit`、`type`、`min`、`max`、`step`、`role`、`source`、`notes`。`role` 是 `attribute`、`css-var`、`const`、`literal-candidate`。`unit` 是 `s`、`ms`、`s-css`、`cubic-bezier`、`unitless`。
+`params.json` 里每个参数有 `key`、`label`、`value`、`unit`、`type`、`min`、`max`、`step`、`role`、`group`、`source`、`notes`。`role` 是 `attribute`、`css-var`、`const`、`css`、`timing`、`easing`、`segment`、`literal-candidate`。`group` 是 `duration`、`delay`、`stagger`、`easing`、`segment`、`spring`、`other`。`unit` 是 `s`、`ms`、`s-css`、`percent`、`ratio`、`cubic-bezier`、`unitless`。图层记 `id`、`label`、位置、宽高、不透明度和图片地址。

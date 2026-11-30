@@ -158,10 +158,77 @@ final class AppModel: ObservableObject {
     func setNumber(id: String, _ number: Double) {
         mutate { doc in
             guard let index = doc.analysis.params.firstIndex(where: { $0.id == id }) else { return }
-            doc.analysis.params[index].value = ParamValue(number: number)
+            var next = number
+            let param = doc.analysis.params[index]
+            if param.meaningGroup == "segment" {
+                if let min = param.min { next = max(min, next) }
+                if let max = param.max { next = min(max, next) }
+            }
+            doc.analysis.params[index].value = ParamValue(number: next)
             doc.dirty = true
         }
         schedulePreview()
+    }
+
+    func selectLayer(_ id: String) {
+        guard var doc = document, doc.selectedLayerID != id else { return }
+        guard doc.analysis.layers.contains(where: { $0.id == id }) else { return }
+        doc.selectedLayerID = id
+        document = doc
+    }
+
+    func setLayerNumber(id: String, field: String, _ number: Double) {
+        mutate { doc in
+            guard let index = doc.analysis.layers.firstIndex(where: { $0.id == id }) else { return }
+            switch field {
+            case "x": doc.analysis.layers[index].x = number
+            case "y": doc.analysis.layers[index].y = number
+            case "opacity": doc.analysis.layers[index].opacity = min(1, max(0, number))
+            case "width": doc.analysis.layers[index].width = number
+            case "height": doc.analysis.layers[index].height = number
+            default: return
+            }
+            doc.dirty = true
+        }
+        schedulePreview()
+    }
+
+    func replaceLayerImage() {
+        guard let current = document,
+              let id = current.selectedLayerID,
+              current.analysis.layers.contains(where: { $0.id == id && !$0.imageKind.isEmpty }) else { return }
+        let panel = NSOpenPanel()
+        panel.title = "替换图片"
+        panel.message = "选一张图片。文件会复制到这个条目的目录里，源码里的地址改成相对路径。"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        var types: [UTType] = [.png, .jpeg, .gif, .svg, .tiff]
+        if let webp = UTType(filenameExtension: "webp") { types.append(webp) }
+        panel.allowedContentTypes = types
+        panel.prompt = "替换"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let data = try Data(contentsOf: url)
+            let folder = appendingRelative(current.primaryRelative, to: current.accessRoot).deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let name = uniqueFileName(for: url.lastPathComponent, in: folder)
+            let destination = folder.appendingPathComponent(name)
+            try data.write(to: destination, options: .atomic)
+            let primaryDir = (current.primaryRelative as NSString).deletingLastPathComponent
+            let relative = primaryDir.isEmpty ? name : primaryDir + "/" + name
+            mutate { doc in
+                guard let index = doc.analysis.layers.firstIndex(where: { $0.id == id }) else { return }
+                doc.analysis.layers[index].imageSrc = "./" + name
+                doc.files.removeAll { $0.relativePath == relative }
+                doc.files.append(StoredFile(relativePath: relative, role: "asset", text: nil, data: data, url: destination))
+                doc.dirty = true
+            }
+            status = "图片已放进条目目录。存储后，源码里的地址会改成 ./\(name)。"
+            schedulePreview()
+        } catch {
+            errorMessage = "图片没有换上：\(error.localizedDescription)"
+        }
     }
 
     func setEasing(id: String, _ values: [Double]) {
@@ -659,7 +726,8 @@ final class AppModel: ObservableObject {
             previewURL: nil,
             previewScript: "",
             previewToken: 0,
-            catalogListID: nil
+            catalogListID: nil,
+            selectedLayerID: nil
         )
     }
 
@@ -679,6 +747,33 @@ final class AppModel: ObservableObject {
                 document.analysis.params[index].confirmed = true
             }
             if !same { changed = true }
+        }
+        for incoming in decoded.layers ?? [] {
+            guard let index = document.analysis.layers.firstIndex(where: { $0.id == incoming.id }) else { continue }
+            if let x = incoming.x, document.analysis.layers[index].x != x {
+                document.analysis.layers[index].x = x
+                changed = true
+            }
+            if let y = incoming.y, document.analysis.layers[index].y != y {
+                document.analysis.layers[index].y = y
+                changed = true
+            }
+            if let opacity = incoming.opacity, document.analysis.layers[index].opacity != opacity {
+                document.analysis.layers[index].opacity = opacity
+                changed = true
+            }
+            if let width = incoming.width, document.analysis.layers[index].width != width {
+                document.analysis.layers[index].width = width
+                changed = true
+            }
+            if let height = incoming.height, document.analysis.layers[index].height != height {
+                document.analysis.layers[index].height = height
+                changed = true
+            }
+            if let imageSrc = incoming.imageSrc, !imageSrc.isEmpty, document.analysis.layers[index].imageSrc != imageSrc {
+                document.analysis.layers[index].imageSrc = imageSrc
+                changed = true
+            }
         }
         if changed {
             document.dirty = true
@@ -706,7 +801,7 @@ final class AppModel: ObservableObject {
             }
             doc.previewRoot = temp
             doc.previewURL = appendingRelative(doc.primaryRelative, to: temp)
-            doc.previewScript = (try? engine.previewScript(doc.analysis, tag: doc.componentTag)) ?? ""
+            doc.previewScript = (try? engine.previewScript(doc.analysis, tag: doc.componentTag, selectedLayerID: doc.selectedLayerID ?? "")) ?? ""
             doc.previewToken += 1
             document = doc
             if let stalePreview {
@@ -951,10 +1046,38 @@ final class AppModel: ObservableObject {
 
 private struct SidecarFile: Decodable {
     var params: [SidecarParam]
+    var layers: [SidecarLayer]?
 }
 
 private struct SidecarParam: Decodable {
     var key: String
     var role: String
     var value: ParamValue
+}
+
+private struct SidecarLayer: Decodable {
+    var id: String
+    var x: Double?
+    var y: Double?
+    var opacity: Double?
+    var width: Double?
+    var height: Double?
+    var imageSrc: String?
+}
+
+private func uniqueFileName(for original: String, in folder: URL) -> String {
+    let cleaned = original
+        .replacingOccurrences(of: "/", with: "-")
+        .replacingOccurrences(of: ":", with: "-")
+    let base = (cleaned as NSString).deletingPathExtension
+    let ext = (cleaned as NSString).pathExtension
+    var name = cleaned.isEmpty ? "image.png" : cleaned
+    var destination = folder.appendingPathComponent(name)
+    var index = 2
+    while FileManager.default.fileExists(atPath: destination.path) && index < 40 {
+        name = ext.isEmpty ? "\(base)-\(index)" : "\(base)-\(index).\(ext)"
+        destination = folder.appendingPathComponent(name)
+        index += 1
+    }
+    return name
 }

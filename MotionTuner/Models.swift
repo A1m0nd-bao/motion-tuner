@@ -51,6 +51,7 @@ struct MotionParam: Codable, Equatable, Identifiable {
     var max: Double?
     var step: Double?
     var role: String
+    var group: String?
     var source: String
     var notes: String
     var confirmed: Bool
@@ -65,6 +66,9 @@ struct MotionParam: Codable, Equatable, Identifiable {
         case "ms": return "毫秒"
         case "s-css": return "CSS 秒"
         case "cubic-bezier": return "贝塞尔"
+        case "percent": return "%"
+        case "ratio": return "比例"
+        case "px": return "像素"
         case "unitless": return "无单位"
         default: return unit
         }
@@ -75,9 +79,88 @@ struct MotionParam: Codable, Equatable, Identifiable {
         case "attribute": return "属性"
         case "css-var": return "CSS 变量"
         case "const": return "常量"
-        case "literal-candidate": return "未确认字面量"
+        case "css": return "CSS"
+        case "timing": return "时间"
+        case "easing": return "缓动"
+        case "segment": return "分段"
+        case "literal-candidate": return "未定位"
         default: return role
         }
+    }
+
+    var meaningGroup: String {
+        if let group, !group.isEmpty, group != "spring" { return group }
+        if type == "easing" || unit == "cubic-bezier" { return "easing" }
+        let name = key.lowercased()
+        if name.contains("delay") { return "delay" }
+        if name.contains("stagger") { return "stagger" }
+        if name.contains("duration") || name == "dur" { return "duration" }
+        return group ?? "other"
+    }
+}
+
+struct LayerBinding: Codable, Equatable {
+    var file: String
+    var start: Int
+    var end: Int
+    var original: String
+    var kind: String
+}
+
+struct LayerBindings: Codable, Equatable {
+    var x: LayerBinding?
+    var y: LayerBinding?
+    var opacity: LayerBinding?
+    var width: LayerBinding?
+    var height: LayerBinding?
+    var image: LayerBinding?
+}
+
+struct MotionLayer: Codable, Equatable, Identifiable {
+    var id: String
+    var label: String
+    var kind: String
+    var selector: String
+    var file: String
+    var source: String
+    var positionModel: String
+    var xAxis: String
+    var yAxis: String
+    var xUnit: String?
+    var yUnit: String?
+    var x: Double?
+    var y: Double?
+    var opacity: Double?
+    var width: Double?
+    var height: Double?
+    var imageKind: String
+    var imageSrc: String
+    var animatedTransform: Bool
+    var notes: String
+    var matchIndex: Int?
+    var bindings: LayerBindings
+
+    var xTitle: String {
+        switch xAxis {
+        case "left": return "x · left"
+        case "right": return "x · right"
+        case "translate": return "x · translate"
+        default: return "x"
+        }
+    }
+
+    var yTitle: String {
+        switch yAxis {
+        case "top": return "y · top"
+        case "bottom": return "y · bottom"
+        case "translate": return "y · translate"
+        default: return "y"
+        }
+    }
+
+    func unitTitle(_ axisUnit: String?, binding: LayerBinding?) -> String {
+        if axisUnit == "px" || binding?.kind == "css-number" { return "像素" }
+        return "坐标"
     }
 }
 
@@ -95,6 +178,7 @@ struct Analysis: Codable, Equatable {
     var containsLottie: Bool
     var notices: [String]
     var params: [MotionParam]
+    var layers: [MotionLayer]
 }
 
 struct CatalogControl: Codable, Equatable {
@@ -172,6 +256,7 @@ struct OpenDocument: Equatable, Identifiable {
     var previewScript: String
     var previewToken: Int
     var catalogListID: String?
+    var selectedLayerID: String?
 
     var primaryURL: URL? {
         files.first { $0.relativePath == primaryRelative }?.url
@@ -258,6 +343,7 @@ struct TextBlob: Encodable {
 struct PreviewRequest: Encodable {
     var analysis: Analysis
     var tag: String
+    var selectedLayerID: String
 }
 
 enum TunerError: LocalizedError {

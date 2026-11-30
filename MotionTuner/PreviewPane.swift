@@ -13,7 +13,9 @@ struct PreviewPane: View {
                     relativePath: document.primaryRelative,
                     accessRoot: document.previewRoot,
                     token: document.previewToken,
-                    script: document.previewScript
+                    script: document.previewScript,
+                    selectedLayerID: document.selectedLayerID ?? "",
+                    onSelectLayer: { model.selectLayer($0) }
                 )
             } else {
                 VStack(alignment: .leading, spacing: 10) {
@@ -39,41 +41,75 @@ struct PreviewWebView: NSViewRepresentable {
     var accessRoot: URL?
     var token: Int
     var script: String
+    var selectedLayerID: String
+    var onSelectLayer: (String) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
+        configuration.userContentController.add(context.coordinator, name: "tunerLayer")
         configuration.setURLSchemeHandler(context.coordinator.files, forURLScheme: "tuner")
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
         webView.underPageBackgroundColor = NSColor(srgbRed: 0.04, green: 0.05, blue: 0.06, alpha: 1)
+        context.coordinator.webView = webView
         return webView
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
         context.coordinator.script = script
+        context.coordinator.onSelect = onSelectLayer
         context.coordinator.files.root = accessRoot
-        guard let accessRoot, context.coordinator.token != token else { return }
-        context.coordinator.token = token
-        let encoded = relativePath.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? relativePath
-        guard let url = URL(string: "tuner://local/" + encoded) else { return }
-        _ = accessRoot
-        webView.load(URLRequest(url: url))
+        context.coordinator.webView = webView
+        let selectionChanged = context.coordinator.selectedLayerID != selectedLayerID
+        context.coordinator.selectedLayerID = selectedLayerID
+        guard let accessRoot else { return }
+        if context.coordinator.token != token {
+            context.coordinator.token = token
+            let encoded = relativePath.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? relativePath
+            guard let url = URL(string: "tuner://local/" + encoded) else { return }
+            _ = accessRoot
+            webView.load(URLRequest(url: url))
+        } else if selectionChanged {
+            context.coordinator.highlight(selectedLayerID, on: webView)
+        }
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         let files = LocalSchemeHandler()
+        weak var webView: WKWebView?
         var token = -1
         var script = ""
+        var selectedLayerID = ""
+        var onSelect: (String) -> Void = { _ in }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             evaluate(script, on: webView)
+            highlight(selectedLayerID, on: webView)
             let current = script
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
+            let selected = selectedLayerID
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self, weak webView] in
+                guard let webView else { return }
                 webView.evaluateJavaScript(current, completionHandler: nil)
+                self?.highlight(selected, on: webView)
             }
+        }
+
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard message.name == "tunerLayer" else { return }
+            let id = message.body as? String ?? ""
+            guard !id.isEmpty else { return }
+            let select = onSelect
+            DispatchQueue.main.async { select(id) }
+        }
+
+        func highlight(_ id: String, on webView: WKWebView) {
+            let escaped = id
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            webView.evaluateJavaScript("window.__tunerSelect && window.__tunerSelect(\"\(escaped)\")", completionHandler: nil)
         }
 
         private func evaluate(_ source: String, on webView: WKWebView) {
