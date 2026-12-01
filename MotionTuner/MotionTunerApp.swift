@@ -21,7 +21,7 @@ struct MotionTunerApp: App {
                 Button("拉取所选条目") { model.pullSelected() }
                     .keyboardShortcut("l")
                 Divider()
-                Button("更换拉取文件夹…") { model.chooseWorkFolder() }
+                Button("更改存放文件夹…") { model.chooseWorkFolder() }
                 Button("在访达中显示") { model.revealInFinder() }
                     .disabled(model.document == nil)
             }

@@ -171,6 +171,7 @@ struct OpenDocument: Equatable, Identifiable {
     var previewURL: URL?
     var previewScript: String
     var previewToken: Int
+    var catalogListID: String?
 
     var primaryURL: URL? {
         files.first { $0.relativePath == primaryRelative }?.url

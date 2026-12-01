@@ -19,7 +19,7 @@ struct PreviewPane: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("预览会显示在这里")
                         .font(.title3)
-                    Text("打开本机 HTML，或从左侧拉取一条当前发布的 Web v1、Web v2、Web v3 或 Motion 示例。自定义元素靠设置属性刷新，CSS 变量写到预览根上，顶层常量会重写一份临时页面再加载。")
+                    Text("点左侧一条 Web v1、Web v2、Web v3 或 Motion 示例，预览会直接打开。副本存在左侧列出的文件夹，默认是桌面的「动效调参」。也可以用「打开 HTML…」打开本机文件。自定义元素靠设置属性刷新，CSS 变量写到预览根上，顶层常量会重写一份临时页面再加载。")
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: 460, alignment: .leading)
                     Text(model.status)
