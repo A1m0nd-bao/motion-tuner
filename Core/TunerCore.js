@@ -2073,6 +2073,167 @@
     return [...new Set(notices)];
   }
 
+  function pushState(states, state) {
+    if (!state || states.some((item) => item.id === state.id)) return;
+    states.push(state);
+  }
+
+  function choiceState(id, title, options, selector, name, map, note) {
+    return {
+      id,
+      title,
+      kind: "choice",
+      note: note || "",
+      options,
+      apply: { type: "attribute", selector, name, inner: "", map },
+    };
+  }
+
+  function clickState(id, title, options, map, selector, inner, note) {
+    return {
+      id,
+      title,
+      kind: "trigger",
+      note: note || "",
+      options,
+      apply: { type: "click", selector: selector || "", name: "", inner: inner || "", map },
+    };
+  }
+
+  function parseLabelMap(source) {
+    const match = /(?:const|let|var)\s+labels\s*=\s*\{([^}]+)\}/.exec(source);
+    if (!match) return [];
+    const options = [];
+    const re = /([A-Za-z_][\w-]*)\s*:\s*["']([^"']+)["']/g;
+    let found;
+    while ((found = re.exec(match[1]))) options.push({ id: found[1], label: found[2] });
+    return options;
+  }
+
+  function parseValueItems(source) {
+    const options = [];
+    const seen = new Set();
+    const re = /value\s*:\s*["']([^"']+)["']\s*,\s*label\s*:\s*["']([^"']+)["']/g;
+    let found;
+    while ((found = re.exec(source))) {
+      if (seen.has(found[1])) continue;
+      seen.add(found[1]);
+      options.push({ id: found[1], label: found[2] });
+    }
+    return options.length >= 2 ? options : [];
+  }
+
+  function tagBefore(text, index) {
+    const window = text.slice(Math.max(0, index - 5000), index);
+    const tags = [...window.matchAll(/const\s+tag\s*=\s*["']([^"']+)["']/g)];
+    if (tags.length) return tags[tags.length - 1][1];
+    const defined = [...window.matchAll(/customElements\.define\(\s*["']([^"']+)["']/g)];
+    return defined.length ? defined[defined.length - 1][1] : "";
+  }
+
+  function quotedNames(listText) {
+    return [...String(listText).matchAll(/["']([A-Za-z0-9_-]+)["']/g)].map((match) => match[1]);
+  }
+
+  function detectStates(files) {
+    const states = [];
+    const blob = files.map((file) => file.text || "").join("\n");
+    const booleanLabels = {
+      active: { title: "开/关", off: "关", on: "开" },
+      paused: { title: "暂停", off: "播放", on: "暂停" },
+      quiet: { title: "声音", off: "出声", on: "安静" },
+    };
+    for (const file of files) {
+      const text = file.text || "";
+      const obsRe = /static\s+observedAttributes\s*=\s*\[([^\]]+)\]/g;
+      let match;
+      while ((match = obsRe.exec(text))) {
+        if (hidden(file, match.index)) continue;
+        const names = quotedNames(match[1]);
+        const tag = tagBefore(text, match.index) || ((/customElements\.define\(\s*["']([^"']+)["']/.exec(text.slice(match.index, match.index + 12000)) || [])[1]) || "";
+        if (!tag) continue;
+        const nearby = text.slice(match.index, match.index + 2500);
+        for (const name of names) {
+          const spec = booleanLabels[name];
+          if (!spec) continue;
+          if (!new RegExp("get\\s+" + name + "\\s*\\(|hasAttribute\\(\\s*[\"']" + name + "[\"']|toggleAttribute\\(\\s*[\"']" + name + "[\"']").test(text)) continue;
+          pushState(states, choiceState(
+            "attr:" + tag + ":" + name,
+            spec.title,
+            [{ id: "off", label: spec.off }, { id: "on", label: spec.on }],
+            tag,
+            name,
+            { off: "__remove__", on: "" },
+            "切换后会播放这一状态下的过渡。"
+          ));
+        }
+        if (names.includes("value")) {
+          const labels = parseLabelMap(text);
+          const items = labels.length >= 2 ? labels : parseValueItems(text);
+          if (items.length >= 2 && /attributeChangedCallback|setAttribute\(\s*["']value["']|get\s+value\s*\(/.test(nearby + text.slice(Math.max(0, match.index - 1500), match.index))) {
+            const map = {};
+            items.forEach((item) => { map[item.id] = item.id; });
+            pushState(states, choiceState("attr:" + tag + ":value", "状态", items, tag, "value", map, "选一个状态后，组件会切过去并播放过渡。"));
+          }
+        }
+      }
+    }
+    const hasActiveToggle = states.some((item) => item.apply && item.apply.name === "active");
+    if (!hasActiveToggle && /button\.icon/.test(blob) && /addEventListener\(\s*["']click["']\s*,\s*change\s*\)/.test(blob)) {
+      pushState(states, clickState("click:icon", "点击", [{ id: "go", label: "点击" }], { go: "button.icon" }, "button.icon", "", "再点一次会在两个状态之间切换。"));
+    }
+    if (!hasActiveToggle && /this\.button\.addEventListener\(\s*["']click["']/.test(blob) && /this\.play\(/.test(blob)) {
+      const defined = /customElements\.define\(\s*["']([^"']+)["']/.exec(blob);
+      if (defined) {
+        pushState(states, clickState("click:" + defined[1], "点击", [{ id: "go", label: "点击" }], { go: defined[1] }, defined[1], "button", "点一下播放这一下的过渡。"));
+      }
+    }
+    if (/\.ub-trigger/.test(blob) && /addEventListener\(\s*["']click["']/.test(blob) && /set\(\s*!selected\s*\)/.test(blob)) {
+      pushState(states, clickState("click:trigger", "点击", [{ id: "go", label: "点击" }], { go: ".ub-trigger" }, ".ub-trigger", "", "再点一次会在选中和未选中之间切换。"));
+    }
+    if (/id=["']reward["']/.test(blob) && /function\s+claim\s*\(|\.claim\(\)/.test(blob)) {
+      const options = [{ id: "claim", label: "领取" }];
+      const map = { claim: "#reward" };
+      if (/id=["']reset["']/.test(blob)) {
+        options.push({ id: "reset", label: "重置" });
+        map.reset = "#reset";
+      }
+      pushState(states, clickState("click:claim", "领取", options, map, "#reward", "", "领取会走页面上原来的按钮。重置回到领取前。"));
+    }
+    if (/id=["']unlock["']/.test(blob) && /membership\s*:\s*true/.test(blob)) {
+      pushState(states, clickState("click:unlock", "开通", [{ id: "go", label: "开通" }], { go: "#unlock" }, "#unlock", "", "这是页面里的开通操作，不是单独做的假状态。"));
+    }
+    if (/id=["']replay["']/.test(blob) && /openPopup/.test(blob) && !/function\s+togglePlay\s*\(/.test(blob)) {
+      const options = [{ id: "replay", label: "重播" }];
+      const map = { replay: "#replay" };
+      if (/class=["']done["']/.test(blob) && /closePopup/.test(blob)) {
+        options.push({ id: "close", label: "关闭" });
+        map.close = "button.done";
+      }
+      pushState(states, clickState("click:replay", options.length > 1 ? "弹窗" : "重播", options, map, "#replay", "", ""));
+    }
+    if (/id=["']play["']/.test(blob) && /function\s+togglePlay\s*\(/.test(blob)) {
+      const options = [{ id: "play", label: "暂停/播放" }];
+      const map = { play: "#play" };
+      if (/id=["']collapse["']/.test(blob) && /setCollapsed/.test(blob)) {
+        options.push({ id: "collapse", label: "收起/展开" });
+        map.collapse = "#collapse";
+      }
+      if (/id=["']flow-toggle["']/.test(blob)) {
+        options.push({ id: "flow", label: "流光开/关" });
+        map.flow = "#flow-toggle";
+      }
+      pushState(states, clickState("click:guide", "引导", options, map, "#play", "", "这些按钮和页面上的控制是同一套。"));
+    }
+    return states;
+  }
+
+  function stateSummaryFor(states, readOnly) {
+    if (readOnly) return { level: "unsupported", title: "", detail: "" };
+    if (states.length) return { level: "ready", title: "", detail: "" };
+    return { level: "autoplay", title: "仅自动播放", detail: "这一页没有可切换的开/关、点击或领取，只能看当前循环。重播会再放一次。" };
+  }
+
   function analyzeItem(payload) {
     const files = (payload.files || []).filter((file) => file && typeof file.text === "string");
     const controls = payload.controls || [];
@@ -2149,6 +2310,9 @@
     if (engines.includes("raf") && !params.some((param) => param.confirmed && (param.group === "duration" || param.group === "easing" || param.group === "transform" || /^omega$/i.test(param.key)))) {
       notices.push("这是逐帧动画。没有找到可单独写回的时长或缓动；压缩脚本和 data URI 不拆。");
     }
+    const stateFiles = readOnlyShell ? [] : sources;
+    const states = detectStates(stateFiles);
+    const stateSummary = stateSummaryFor(states, readOnlyShell);
     const coverage = buildCoverage(readOnlyShell, readOnlyShell ? "这是 iframe / srcdoc 外壳。可以预览，本轮不改写内部文档，也不列出图层。" : "", params, engines, joined);
     if (coverage.detail && coverage.level !== "unsupported") notices.push(coverage.detail);
     const primaryEngine = engines.find((item) => item !== "lottie" && item !== "raf") || engines[0] || "unrecognized";
@@ -2166,6 +2330,8 @@
       containsLottie: lottie,
       notices: collectNotices(joined, notices, params),
       coverage,
+      states,
+      stateSummary,
       params,
       layers,
     };
@@ -2396,6 +2562,7 @@
       tag,
       selectedLayerId: payload.selectedLayerId || payload.selectedLayerID || "",
       layers: (analysis.layers || []).map((layer) => ({ id: layer.id, selector: layer.selector, matchIndex: layer.matchIndex || 0 })),
+      states: analysis.states || [],
       params: (analysis.params || []).filter((param) => param.confirmed).map((param) => ({
         key: param.key,
         role: param.role,
@@ -2486,10 +2653,51 @@ function tunerPaint(id) {
     });
   });
 }
+function tunerNodes(selector) {
+  const found = [];
+  function walk(root) {
+    if (!root || !root.querySelectorAll) return;
+    try { root.querySelectorAll(selector).forEach((node) => found.push(node)); } catch (error) {}
+    root.querySelectorAll("*").forEach((node) => { if (node.shadowRoot) walk(node.shadowRoot); });
+  }
+  walk(document);
+  return found;
+}
+window.__tunerApplyState = (controlId, optionId) => {
+  const control = (payload.states || []).find((item) => item.id === controlId);
+  if (!control || !control.apply) return;
+  const spec = control.apply;
+  const key = optionId || (control.options && control.options[0] && control.options[0].id);
+  if (spec.type === "attribute") {
+    const raw = spec.map ? spec.map[key] : "";
+    tunerNodes(spec.selector).forEach((node) => {
+      if (raw === "__remove__") node.removeAttribute(spec.name);
+      else node.setAttribute(spec.name, raw == null ? "" : String(raw));
+    });
+  }
+  if (spec.type === "click") {
+    const selector = (spec.map && spec.map[key]) || spec.selector;
+    window.__tunerApplyingState = true;
+    try {
+      if (spec.inner) {
+        tunerNodes(selector).forEach((host) => {
+          const button = host.shadowRoot && host.shadowRoot.querySelector(spec.inner);
+          if (button) button.click();
+        });
+      } else {
+        const node = tunerNodes(selector)[0];
+        if (node) node.click();
+      }
+    } finally {
+      window.__tunerApplyingState = false;
+    }
+  }
+};
 window.__tunerSelect = (id) => { tunerStamp(); tunerPaint(id || ""); };
 if (!window.__tunerLayerReady) {
   window.__tunerLayerReady = true;
   document.addEventListener("click", (event) => {
+    if (window.__tunerApplyingState) return;
     const path = event.composedPath ? event.composedPath() : [];
     for (const node of path) {
       if (node && node.getAttribute && node.getAttribute("data-tuner-layer")) {

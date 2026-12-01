@@ -189,6 +189,36 @@ struct Analysis: Codable, Equatable {
     var params: [MotionParam]
     var layers: [MotionLayer]
     var coverage: Coverage
+    var states: [PreviewStateControl]
+    var stateSummary: StateSummary
+}
+
+struct StateOption: Codable, Equatable, Identifiable {
+    var id: String
+    var label: String
+}
+
+struct StateApply: Codable, Equatable {
+    var type: String
+    var selector: String
+    var name: String
+    var inner: String
+    var map: [String: String]
+}
+
+struct PreviewStateControl: Codable, Equatable, Identifiable {
+    var id: String
+    var title: String
+    var kind: String
+    var note: String
+    var options: [StateOption]
+    var apply: StateApply
+}
+
+struct StateSummary: Codable, Equatable {
+    var level: String
+    var title: String
+    var detail: String
 }
 
 struct CatalogControl: Codable, Equatable {
@@ -265,6 +295,8 @@ struct OpenDocument: Equatable, Identifiable {
     var previewURL: URL?
     var previewScript: String
     var previewToken: Int
+    var previewStateToken: Int
+    var previewStateScript: String
     var catalogListID: String?
     var selectedLayerID: String?
 

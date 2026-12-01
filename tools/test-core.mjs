@@ -496,7 +496,52 @@ const voice = TunerCore.analyzeItem({
 });
 check("voice limited", voice.coverage.level === "limited" && voice.coverage.title === "仅限制可改" && voice.params.some((item) => item.key === "local" && item.unit === "unitless"));
 const relic = TunerCore.analyzeItem({ id: "sipplay-relic-journey", name: "外壳", files: [{ name: "relic.html", role: "html", text: "<!doctype html><iframe srcdoc=\"" + "x".repeat(20) + "\"></iframe>" }] });
-check("relic unsupported", relic.coverage.level === "unsupported" && relic.coverage.title === "暂不支持" && relic.layers.length === 0);
+check("relic unsupported", relic.coverage.level === "unsupported" && relic.coverage.title === "暂不支持" && relic.layers.length === 0 && relic.states.length === 0);
+
+console.log("preview states");
+const toggle = TunerCore.analyzeItem({
+  id: "toggle",
+  name: "图钉",
+  files: [{ name: "pin.js", role: "script", text: "const tag='sipplay-pin-toggle'; class Pin extends HTMLElement { static observedAttributes=['active','duration','label']; get active(){return this.hasAttribute('active')} attributeChangedCallback(){this.apply(false)} apply(){} } customElements.define(tag, Pin);" }],
+});
+const toggleOn = toggle.states.find((item) => item.title === "开/关");
+check("toggle on off", toggleOn && toggleOn.options.map((item) => item.label).join("/") === "关/开" && toggleOn.apply.map.off === "__remove__" && toggleOn.apply.selector === "sipplay-pin-toggle");
+const clickItem = TunerCore.analyzeItem({
+  id: "arrow",
+  name: "箭头",
+  files: [{ name: "arrow.html", role: "html", text: "<button class='icon'></button><script>for(const button of document.querySelectorAll('button.icon')){button.addEventListener('click',change)} function change(){target=target?0:1}</script>" }],
+});
+check("click state", clickItem.states.some((item) => item.title === "点击" && item.apply.selector === "button.icon"));
+const claim = TunerCore.analyzeItem({
+  id: "paid",
+  name: "奖励",
+  files: [{ name: "paid.html", role: "html", text: "<button id='reward'></button><button id='reset'></button><script>function claim(){return true} controller.claim=claim; get('reward').addEventListener('click',()=>controller.claim());</script>" }],
+});
+const claimState = claim.states.find((item) => item.title === "领取");
+check("claim and reset", claimState && claimState.options.map((item) => item.label).join("/") === "领取/重置");
+const autoplay = TunerCore.analyzeItem({
+  id: "loop",
+  name: "循环",
+  files: [{ name: "loop.html", role: "html", text: "<style>@keyframes spin{to{transform:rotate(1turn)}} .box{animation:spin 2s infinite}</style><div class='box'></div>" }],
+});
+check("autoplay only", autoplay.states.length === 0 && autoplay.stateSummary.title === "仅自动播放");
+const valued = TunerCore.analyzeItem({
+  id: "plus",
+  name: "加号",
+  files: [{ name: "plus.js", role: "script", text: "const tag='sipplay-plus-arrow-toggle'; const labels={add:'加号',disabled:'不可发送',ready:'可发送'}; class Plus extends HTMLElement { static observedAttributes=['value','duration']; get value(){return this.getAttribute('value')} attributeChangedCallback(){} } customElements.define(tag, Plus);" }],
+});
+check("value states", valued.states.some((item) => item.title === "状态" && item.options.map((option) => option.label).join("/") === "加号/不可发送/可发送"));
+const preview = TunerCore.applyPreview({ analysis: toggle, tag: "sipplay-pin-toggle", selectedLayerID: "" });
+check("preview state hook", preview.includes("__tunerApplyState") && preview.includes("sipplay-pin-toggle") && preview.includes("__remove__"));
+check("state does not edit source", TunerCore.applyEdits({ analysis: toggle, files: [{ name: "pin.js", role: "script", text: "const tag='sipplay-pin-toggle'; class Pin extends HTMLElement { static observedAttributes=['active','duration','label']; get active(){return this.hasAttribute('active')} attributeChangedCallback(){this.apply(false)} apply(){} } customElements.define(tag, Pin);" }] }).files[0].changed === false);
+if (live && fs.existsSync(path.join(research, "paid.html"))) {
+  const paidLive = TunerCore.analyzeItem({ id: "sipplay-paid-reward", name: "付费", files: [{ name: "paid.html", role: "html", text: read("paid.html") }] });
+  check("live claim", paidLive.states.some((item) => item.title === "领取" && item.options.some((option) => option.label === "领取")));
+  const cheersLiveStates = TunerCore.analyzeItem({ id: "sipplay-cheers-popup", name: "碰杯", files: [{ name: "cheers.html", role: "html", text: read("cheers.html") }] });
+  check("live cheers states", cheersLiveStates.states.some((item) => item.options.some((option) => option.label === "重播") && item.options.some((option) => option.label === "关闭")));
+  const relicLive = TunerCore.analyzeItem({ id: "sipplay-relic-journey", name: "relic", files: [{ name: "relic.html", role: "html", text: read("relic.html") }] });
+  check("live relic no states", relicLive.states.length === 0);
+}
 
 console.log(failed ? "\n" + failed + " failed" : "\nall passed");
 process.exit(failed ? 1 : 0);

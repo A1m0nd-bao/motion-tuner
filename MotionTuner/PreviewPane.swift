@@ -15,6 +15,8 @@ struct PreviewPane: View {
                     token: document.previewToken,
                     script: document.previewScript,
                     selectedLayerID: document.selectedLayerID ?? "",
+                    stateToken: document.previewStateToken,
+                    stateScript: document.previewStateScript,
                     onSelectLayer: { model.selectLayer($0) }
                 )
             } else {
@@ -42,6 +44,8 @@ struct PreviewWebView: NSViewRepresentable {
     var token: Int
     var script: String
     var selectedLayerID: String
+    var stateToken: Int
+    var stateScript: String
     var onSelectLayer: (String) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -63,8 +67,11 @@ struct PreviewWebView: NSViewRepresentable {
         context.coordinator.onSelect = onSelectLayer
         context.coordinator.files.root = accessRoot
         context.coordinator.webView = webView
+        context.coordinator.stateScript = stateScript
         let selectionChanged = context.coordinator.selectedLayerID != selectedLayerID
         context.coordinator.selectedLayerID = selectedLayerID
+        let stateChanged = context.coordinator.stateToken != stateToken
+        context.coordinator.stateToken = stateToken
         guard let accessRoot else { return }
         if context.coordinator.token != token {
             context.coordinator.token = token
@@ -72,6 +79,8 @@ struct PreviewWebView: NSViewRepresentable {
             guard let url = URL(string: "tuner://local/" + encoded) else { return }
             _ = accessRoot
             webView.load(URLRequest(url: url))
+        } else if stateChanged {
+            context.coordinator.evaluate(stateScript, on: webView)
         } else if selectionChanged {
             context.coordinator.highlight(selectedLayerID, on: webView)
         }
@@ -83,11 +92,14 @@ struct PreviewWebView: NSViewRepresentable {
         var token = -1
         var script = ""
         var selectedLayerID = ""
+        var stateToken = 0
+        var stateScript = ""
         var onSelect: (String) -> Void = { _ in }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             evaluate(script, on: webView)
             highlight(selectedLayerID, on: webView)
+            evaluate(stateScript, on: webView)
             let current = script
             let selected = selectedLayerID
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self, weak webView] in
@@ -105,6 +117,11 @@ struct PreviewWebView: NSViewRepresentable {
             DispatchQueue.main.async { select(id) }
         }
 
+        func evaluate(_ source: String, on webView: WKWebView) {
+            guard !source.isEmpty else { return }
+            webView.evaluateJavaScript(source, completionHandler: nil)
+        }
+
         func highlight(_ id: String, on webView: WKWebView) {
             let escaped = id
                 .replacingOccurrences(of: "\\", with: "\\\\")
@@ -112,10 +129,6 @@ struct PreviewWebView: NSViewRepresentable {
             webView.evaluateJavaScript("window.__tunerSelect && window.__tunerSelect(\"\(escaped)\")", completionHandler: nil)
         }
 
-        private func evaluate(_ source: String, on webView: WKWebView) {
-            guard !source.isEmpty else { return }
-            webView.evaluateJavaScript(source, completionHandler: nil)
-        }
     }
 }
 

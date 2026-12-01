@@ -40,6 +40,7 @@ struct InspectorView: View {
                 }
                 engines(document)
                 if !document.analysis.readOnly {
+                    stateSection(document)
                     parameterSection("Motion 弹簧", params(document, spring: "motion"))
                     parameterSection("自定义弹簧", params(document, spring: "custom"), note: "stiffness / damping / mass，和 bounce + duration 分开。")
                     let blocks = organized(document)
@@ -132,6 +133,41 @@ struct InspectorView: View {
     private func params(_ document: OpenDocument, spring: String?) -> [MotionParam] {
         document.analysis.params.filter { param in
             param.role != "literal-candidate" && springFamily(param, document) == spring
+        }
+    }
+
+    private func stateSection(_ document: OpenDocument) -> some View {
+        let states = document.analysis.states
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("状态")
+                .font(.headline)
+            if states.isEmpty {
+                if !document.analysis.stateSummary.title.isEmpty {
+                    Text(document.analysis.stateSummary.title + "。" + document.analysis.stateSummary.detail)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                ForEach(states) { control in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(control.title)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            ForEach(control.options) { option in
+                                Button(option.label) {
+                                    model.applyState(controlID: control.id, optionID: option.id)
+                                }
+                            }
+                        }
+                        if !control.note.isEmpty {
+                            Text(control.note)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
         }
     }
 

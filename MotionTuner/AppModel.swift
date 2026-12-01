@@ -254,6 +254,13 @@ final class AppModel: ObservableObject {
         rebuildPreview()
     }
 
+    func applyState(controlID: String, optionID: String) {
+        mutate { doc in
+            doc.previewStateToken += 1
+            doc.previewStateScript = "window.__tunerApplyState && window.__tunerApplyState(\(jsLiteral(controlID)), \(jsLiteral(optionID)))"
+        }
+    }
+
     func save() {
         guard var doc = document else { return }
         if doc.analysis.readOnly {
@@ -726,6 +733,8 @@ final class AppModel: ObservableObject {
             previewURL: nil,
             previewScript: "",
             previewToken: 0,
+            previewStateToken: 0,
+            previewStateScript: "",
             catalogListID: nil,
             selectedLayerID: nil
         )
@@ -1063,6 +1072,13 @@ private struct SidecarLayer: Decodable {
     var width: Double?
     var height: Double?
     var imageSrc: String?
+}
+
+private func jsLiteral(_ text: String) -> String {
+    let escaped = text
+        .replacingOccurrences(of: "\\", with: "\\\\")
+        .replacingOccurrences(of: "\"", with: "\\\"")
+    return "\"\(escaped)\""
 }
 
 private func uniqueFileName(for original: String, in folder: URL) -> String {
