@@ -24,6 +24,7 @@ struct InspectorView: View {
     }
 
     private func inspector(_ document: OpenDocument) -> some View {
+        ScrollViewReader { proxy in
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 header(document)
@@ -92,6 +93,19 @@ struct InspectorView: View {
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .onChange(of: model.focusToken) { _, _ in
+            if !model.focusSection.isEmpty {
+                expandedSections[model.focusSection] = true
+            }
+            let target = model.focusParamID
+            guard !target.isEmpty else { return }
+            DispatchQueue.main.async {
+                withAnimation(.easeOut(duration: 0.15)) {
+                    proxy.scrollTo(target, anchor: .center)
+                }
+            }
+        }
         }
     }
 
@@ -190,7 +204,7 @@ struct InspectorView: View {
 
     private func expanded(_ title: String, count: Int, total: Int) -> Binding<Bool> {
         Binding(
-            get: { expandedSections[title] ?? (total <= 16 && count <= 8) },
+            get: { expandedSections[title] ?? (model.focusSection == title || (total <= 16 && count <= 8)) },
             set: { expandedSections[title] = $0 }
         )
     }
@@ -410,7 +424,12 @@ private struct ParameterCard: View {
             }
         }
         .padding(10)
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+        .background(Color.primary.opacity(model.focusParamID == param.id ? 0.12 : 0.04), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(model.focusParamID == param.id ? Color.white.opacity(0.7) : Color.clear, lineWidth: 1)
+        )
+        .id(param.id)
     }
 
     @ViewBuilder

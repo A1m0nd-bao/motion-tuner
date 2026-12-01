@@ -543,5 +543,91 @@ if (live && fs.existsSync(path.join(research, "paid.html"))) {
   check("live relic no states", relicLive.states.length === 0);
 }
 
+console.log("timeline");
+function keyframe(analysis, section, labelPart) {
+  const track = analysis.timeline.tracks.find((item) => item.label === section);
+  if (!track) return null;
+  for (const property of track.properties) {
+    const frame = property.keyframes.find((item) => String(item.label).includes(labelPart));
+    if (frame) return frame;
+  }
+  return null;
+}
+const v2Timeline = TunerCore.analyzeItem({
+  id: "nudge-v2",
+  name: "箭头",
+  motionVersion: "v2",
+  files: [{ name: "image-arrow.html", role: "html", text: "<style>.box{animation:nudge 1s 1.1s both}@keyframes nudge{0%{transform:translateX(0)}18%{transform:translateX(4px)}51%{transform:translateX(-2px)}100%{transform:translateX(0)}}</style><div class='box'></div>" }],
+});
+const nudgeTrack = v2Timeline.timeline.tracks.find((item) => item.label === "nudge");
+const nudgeMid = keyframe(v2Timeline, "nudge", "18%");
+const nudgeLate = keyframe(v2Timeline, "nudge", "51%");
+check("v2 delay range", nudgeTrack && nudgeTrack.rangeKnown && Math.abs(nudgeTrack.start - 1.1) < 0.001 && Math.abs(nudgeTrack.end - 2.1) < 0.001, JSON.stringify(nudgeTrack && { start: nudgeTrack.start, end: nudgeTrack.end, note: nudgeTrack.note }));
+check("v2 multi keyframe times", nudgeMid && nudgeLate && Math.abs(nudgeMid.time - 1.28) < 0.001 && Math.abs(nudgeLate.time - (1.1 + 0.51)) < 0.001, JSON.stringify({ mid: nudgeMid && nudgeMid.time, late: nudgeLate && nudgeLate.time }));
+check("v2 seek css", v2Timeline.timeline.seek === "css" && v2Timeline.timeline.duration === 2.1);
+const v2Duration = v2Timeline.params.find((item) => item.group === "duration" && item.section === "nudge");
+if (v2Duration) v2Duration.value = 2;
+const rebuilt = TunerCore.rebuildTimeline({ params: v2Timeline.params, links: v2Timeline.timelineLinks, seek: v2Timeline.timeline.seek, seekNote: "" });
+const rebuiltTrack = rebuilt.tracks.find((item) => item.label === "nudge");
+const rebuiltMid = rebuiltTrack && rebuiltTrack.properties.flatMap((item) => item.keyframes).find((item) => item.label.includes("18%"));
+check("rebuild after duration edit", v2Duration && rebuiltTrack && Math.abs(rebuiltTrack.end - 3.1) < 0.001 && rebuiltMid && Math.abs(rebuiltMid.time - (1.1 + 0.36)) < 0.001, JSON.stringify({ end: rebuiltTrack && rebuiltTrack.end, time: rebuiltMid && rebuiltMid.time }));
+
+const v1Timeline = TunerCore.analyzeItem({
+  id: "home-v1",
+  name: "首页",
+  motionVersion: "v1",
+  files: [{ name: "home.js", role: "script", text: "class Home extends HTMLElement { static observedAttributes=['duration','active']; get duration(){return Number(this.getAttribute('duration'))||0.56} apply(){const d=this.duration; animate(target,{times:[0,0.13,0.43,0.77,1], scale: on ? [null, 0.97, 1, 1, 1] : 1}); animate(target,{times:[0,0.4,1], scale:[1, 0.2 * d, 1]}); } } customElements.define('sipplay-home', Home);" }],
+});
+const whole = v1Timeline.timeline.tracks.find((item) => item.label === "整体");
+const house = v1Timeline.timeline.tracks.find((item) => item.label !== "整体" && item.properties.some((item) => item.keyframes.some((frame) => frame.time == null)));
+check("v1 duration bar", whole && whole.rangeKnown && Math.abs(whole.end - 0.56) < 0.001, JSON.stringify(whole && { start: whole.start, end: whole.end }));
+check("v1 ratio stays unknown", house && house.rangeKnown === false && house.note === "区间未知" && house.properties.some((item) => item.keyframes.some((frame) => frame.time == null)), JSON.stringify(v1Timeline.timeline.tracks.map((item) => ({ label: item.label, known: item.rangeKnown, note: item.note, times: item.properties.flatMap((property) => property.keyframes.map((frame) => frame.time)) }))));
+check("v1 seek motion", v1Timeline.timeline.seek === "motion");
+
+const v3Timeline = TunerCore.analyzeItem({
+  id: "auto-v3",
+  name: "引导",
+  motionVersion: "v3",
+  files: [{ name: "auto.html", role: "html", text: "<style>:root{--guide-duration:5.6s}.thumb{animation:thumb-on var(--guide-duration) infinite both}@keyframes thumb-on{0%{opacity:0}40%{opacity:1}100%{opacity:1}}</style><div class='thumb'></div>" }],
+});
+const thumb = v3Timeline.timeline.tracks.find((item) => item.label === "thumb-on");
+const thumbFrame = keyframe(v3Timeline, "thumb-on", "40%");
+check("v3 var duration and loop", thumb && thumb.rangeKnown && thumb.loop && Math.abs(thumb.end - 5.6) < 0.001, JSON.stringify(thumb && { end: thumb.end, loop: thumb.loop, note: thumb.note }));
+check("v3 keyframe from var", thumbFrame && Math.abs(thumbFrame.time - 2.24) < 0.001, JSON.stringify(thumbFrame));
+check("v3 seek css", v3Timeline.timeline.seek === "css" && v3Timeline.timeline.duration === 5.6);
+
+const rafOnly = TunerCore.analyzeItem({
+  id: "ice",
+  name: "冰球",
+  files: [{ name: "ice.html", role: "html", text: "<script>class Ice extends HTMLElement { frame(){const omega=20; requestAnimationFrame(this.frame)} } customElements.define('sipplay-ice', Ice);</script>" }],
+});
+check("raf seek unsupported", rafOnly.timeline.seek === "none" && rafOnly.timeline.seekNote === "仅可预览播放，不支持定位");
+
+if (live && fs.existsSync(path.join(research, "image-arrow.html"))) {
+  const arrowLive = TunerCore.analyzeItem({ id: "sipplay-image-arrow", name: "箭头", motionVersion: "v2", files: [{ name: "image-arrow.html", role: "html", text: read("image-arrow.html") }] });
+  const liveNudge = arrowLive.timeline.tracks.find((item) => item.label === "nudge");
+  const liveMid = keyframe(arrowLive, "nudge", "18%");
+  check("live v2 nudge", liveNudge && liveNudge.rangeKnown && Math.abs(liveNudge.end - 0.58) < 0.001 && liveMid && Math.abs(liveMid.time - 0.58 * 0.18) < 0.001, JSON.stringify({ end: liveNudge && liveNudge.end, time: liveMid && liveMid.time, seek: arrowLive.timeline.seek }));
+}
+if (live && fs.existsSync(path.join(research, "home.js"))) {
+  const homeLive = TunerCore.analyzeItem({ id: "sipplay-home-settle-toggle", name: "首页", motionVersion: "v1", files: [{ name: "home.js", role: "script", text: read("home.js") }] });
+  const homeWhole = homeLive.timeline.tracks.find((item) => item.label === "整体");
+  const homeHouse = homeLive.timeline.tracks.find((item) => item.label === "房屋");
+  check("live v1 home", homeWhole && Math.abs(homeWhole.end - 0.56) < 0.001 && homeHouse && homeHouse.rangeKnown === false && homeHouse.note === "区间未知", JSON.stringify({ whole: homeWhole && homeWhole.end, house: homeHouse && homeHouse.note, seek: homeLive.timeline.seek }));
+}
+if (live && fs.existsSync(path.join(research, "auto.html"))) {
+  const autoLive = TunerCore.analyzeItem({ id: "sipplay-auto-photos", name: "Auto", motionVersion: "v3", files: [{ name: "auto.html", role: "html", text: read("auto.html") }] });
+  check("live v3 auto", autoLive.timeline.seek === "css" && autoLive.timeline.duration >= 5.6, String(autoLive.timeline.duration));
+}
+if (live && fs.existsSync(path.join(research, "ice.html"))) {
+  const iceLive = TunerCore.analyzeItem({ id: "sipplay-ice-hockey-button-lite", name: "ice", files: [{ name: "ice.html", role: "html", text: read("ice.html") }] });
+  check("live ice unsupported seek", iceLive.timeline.seek === "none" && iceLive.timeline.seekNote === "仅可预览播放，不支持定位");
+}
+if (live && fs.existsSync(path.join(research, "cheers.html"))) {
+  const cheersLive = TunerCore.analyzeItem({ id: "sipplay-cheers-popup", name: "碰杯", motionVersion: "v2", files: [{ name: "cheers.html", role: "html", text: read("cheers.html") }] });
+  const cup = keyframe(cheersLive, "左杯", "offset 0.22");
+  check("live cheers offset", cheersLive.timeline.seek === "waapi" && cup && Math.abs(cup.time - 3.9 * 0.22) < 0.02, JSON.stringify(cup && { time: cup.time, seek: cheersLive.timeline.seek }));
+}
+
 console.log(failed ? "\n" + failed + " failed" : "\nall passed");
 process.exit(failed ? 1 : 0);

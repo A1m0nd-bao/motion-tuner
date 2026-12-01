@@ -758,6 +758,7 @@
       params.push(param);
     }
     if (spec.section && !param.section) param.section = spec.section;
+    if (spec.marker && !param.marker) param.marker = spec.marker;
     addBinding(param, spec.binding);
     if (spec.source) {
       const bits = new Set(param.source ? param.source.split("；") : []);
@@ -1510,8 +1511,20 @@
       step: String(spec.raw).includes(".") ? 0.01 : 1,
       source: spec.source,
       notes: "按源码原来的单位写回。",
+      marker: spec.marker || markerFromWhere(spec.where),
       binding: spec.binding,
     });
+  }
+
+  function markerFromWhere(where) {
+    const text = String(where || "");
+    const percent = /(-?(?:\d+\.\d+|\.\d+|\d+))\s*%/.exec(text);
+    if (percent) return { kind: "percent", value: Number(percent[1]) };
+    const offset = /offset\s+(-?(?:\d+\.\d+|\.\d+|\d+))/.exec(text);
+    if (offset) return { kind: "ratio", value: Number(offset[1]) };
+    const point = /第(\d+)点/.exec(text);
+    if (point) return { kind: "index", value: Number(point[1]) };
+    return null;
   }
 
   function scanTransformValue(text, valueStart, valueEnd, section, where, source, file, params) {
@@ -1624,6 +1637,11 @@
       if (!propMatch) continue;
       if (!/animate\(/.test(text.slice(Math.max(0, match.index - 700), match.index))) continue;
       const parts = match[1].split(",");
+      const aroundTimes = text.slice(Math.max(0, match.index - 280), Math.min(text.length, match.index + 420));
+      const timesMatch = /times\s*:\s*\[([^\]]+)\]/.exec(aroundTimes);
+      const times = timesMatch && timesMatch[1].split(",").every((part) => /^\s*-?(?:\d+\.\d+|\.\d+|\d+)\s*$/.test(part))
+        ? timesMatch[1].split(",").map((part) => Number(part.trim()))
+        : null;
       const target = meaningfulTarget(animateTarget(text.slice(Math.max(0, match.index - 500), match.index)));
       const section = target ? targetTitle(target) : "关键帧";
       const prop = propMatch[1];
@@ -1636,9 +1654,11 @@
         if (token === "null" || token === "undefined" || at < 0) return;
         if (taken(params, file.name, at)) return;
         seen += 1;
+        const ratio = times && index < times.length ? times[index] : null;
         pushTransform(params, file, {
           section,
           where: "第" + (index + 1) + "点",
+          marker: ratio == null ? { kind: "index", value: index + 1 } : { kind: "ratio", value: ratio },
           prop,
           axis: prop === "x" ? "x" : prop === "y" ? "y" : "",
           raw: token,
@@ -2228,6 +2248,177 @@
     return states;
   }
 
+  function secondsOf(param) {
+    if (!param || Array.isArray(param.value)) return null;
+    const value = Number(param.value);
+    if (!Number.isFinite(value)) return null;
+    if (param.unit === "ms") return value / 1000;
+    if (param.unit === "s" || param.unit === "s-css") return value;
+    return null;
+  }
+
+  function propertyOf(param) {
+    const label = String(param.label || "");
+    if (/位移\s*x/.test(label)) return { id: "x", label: "位移 x" };
+    if (/位移\s*y/.test(label)) return { id: "y", label: "位移 y" };
+    if (/缩放/.test(label)) return { id: "scale", label: "缩放" };
+    if (/旋转/.test(label)) return { id: "rotate", label: "旋转" };
+    if (/不透明度/.test(label)) return { id: "opacity", label: "不透明度" };
+    if (param.group === "segment") return { id: "segment", label: "分段" };
+    return null;
+  }
+
+  function extractTimelineLinks(files, params) {
+    const uses = {};
+    const loops = [];
+    let shared = null;
+    for (const file of files) {
+      const text = file.text || "";
+      const animRe = /animation\s*:\s*([A-Za-z_][\w-]*)\b([^;{}]*)/g;
+      let match;
+      while ((match = animRe.exec(text))) {
+        if (hidden(file, match.index)) continue;
+        const name = match[1];
+        const rest = match[2] || "";
+        const variable = /var\(\s*(--[\w-]+)\s*\)/.exec(rest);
+        if (variable && !uses[name]) uses[name] = variable[1];
+        if (/\binfinite\b/.test(rest) && !loops.includes(name)) loops.push(name);
+      }
+      if (!shared && /\.animate\(\s*[A-Za-z_$][\w$]*\s*,\s*\{[^}]*\bduration\b/.test(text)) {
+        const constant = params.find((param) => param.role === "const" && /^duration$/i.test(param.key) && secondsOf(param) != null);
+        if (constant) shared = { key: constant.key, role: constant.role };
+      }
+    }
+    return { uses, loops, shared };
+  }
+
+  function localOf(param, params) {
+    if (param.marker && param.marker.kind === "percent") return { ratio: Number(param.marker.value) / 100, local: Number(param.marker.value), localUnit: "percent" };
+    if (param.marker && param.marker.kind === "ratio") return { ratio: Number(param.marker.value), local: Number(param.marker.value), localUnit: "ratio" };
+    if (param.group === "segment" && param.unit === "percent") return { ratio: Number(param.value) / 100, local: Number(param.value), localUnit: "percent" };
+    if (param.group === "segment" && param.unit === "ratio") return { ratio: Number(param.value), local: Number(param.value), localUnit: "ratio" };
+    if (param.marker && param.marker.kind === "index") {
+      const ratios = params
+        .filter((item) => (item.section || "整体") === (param.section || "整体") && item.group === "segment" && item.unit === "ratio")
+        .map((item) => Number(item.value))
+        .filter((value) => Number.isFinite(value))
+        .sort((a, b) => a - b);
+      const ratio = ratios[Number(param.marker.value) - 1];
+      if (ratio == null) return null;
+      return { ratio, local: ratio, localUnit: "ratio" };
+    }
+    return null;
+  }
+
+  function buildTimeline(params, links, seek) {
+    const list = params || [];
+    const uses = (links && links.uses) || {};
+    const loops = new Set((links && links.loops) || []);
+    const clocks = {};
+    const clockFor = (section) => {
+      if (!clocks[section]) clocks[section] = { duration: null, delay: 0, delaySet: false, loop: loops.has(section) };
+      return clocks[section];
+    };
+    for (const param of list) {
+      if (param.role === "literal-candidate" && !param.confirmed) continue;
+      const seconds = secondsOf(param);
+      if (seconds == null) continue;
+      const section = param.section || "整体";
+      if (param.group === "duration") clockFor(section).duration = seconds;
+      if (param.group === "delay") {
+        const clock = clockFor(section);
+        clock.delay = seconds;
+        clock.delaySet = true;
+      }
+    }
+    for (const name of Object.keys(uses)) {
+      const source = list.find((param) => param.key === uses[name] && param.role === "css-var");
+      const seconds = secondsOf(source);
+      if (seconds != null && clockFor(name).duration == null) clockFor(name).duration = seconds;
+    }
+    let sharedSeconds = null;
+    if (links && links.shared) {
+      const source = list.find((param) => param.key === links.shared.key && param.role === links.shared.role);
+      sharedSeconds = secondsOf(source);
+    }
+    const tracks = new Map();
+    const trackFor = (section) => {
+      if (!tracks.has(section)) {
+        const clock = clocks[section] || { duration: null, delay: 0, delaySet: false, loop: false };
+        const known = clock.duration != null;
+        tracks.set(section, {
+          id: section,
+          label: section,
+          start: known || clock.delaySet ? clock.delay || 0 : null,
+          end: known ? (clock.delay || 0) + clock.duration : null,
+          rangeKnown: known,
+          loop: !!clock.loop,
+          note: known ? (clock.loop ? "循环" : "") : "区间未知",
+          properties: [],
+        });
+      }
+      return tracks.get(section);
+    };
+    Object.keys(clocks).forEach(trackFor);
+    for (const param of list) {
+      const property = propertyOf(param);
+      const local = property && localOf(param, list);
+      if (!property || !local || !Number.isFinite(local.ratio)) continue;
+      const section = param.section || "整体";
+      const clock = clocks[section];
+      let time = null;
+      if (clock && clock.duration != null) time = (clock.delay || 0) + local.ratio * clock.duration;
+      else if (sharedSeconds != null) time = (clock && clock.delay ? clock.delay : 0) + local.ratio * sharedSeconds;
+      const track = trackFor(section);
+      if (!track.rangeKnown && time != null && sharedSeconds != null) {
+        track.start = clock && clock.delay ? clock.delay : 0;
+        track.end = track.start + sharedSeconds;
+        track.rangeKnown = true;
+        track.note = "";
+      }
+      let bucket = track.properties.find((item) => item.id === property.id);
+      if (!bucket) {
+        bucket = { id: property.id, label: property.label, keyframes: [] };
+        track.properties.push(bucket);
+      }
+      bucket.keyframes.push({
+        time,
+        local: local.local,
+        localUnit: local.localUnit,
+        value: typeof param.value === "number" ? param.value : null,
+        paramId: param.key + "\u001f" + param.role,
+        label: param.label || "",
+      });
+    }
+    let duration = 0;
+    for (const track of tracks.values()) {
+      if (track.end != null) duration = Math.max(duration, track.end);
+      for (const property of track.properties) {
+        property.keyframes.sort((a, b) => (a.time == null ? 1 : b.time == null ? -1 : a.time - b.time));
+        for (const frame of property.keyframes) if (frame.time != null) duration = Math.max(duration, frame.time);
+      }
+    }
+    const visible = [...tracks.values()].filter((track) => track.rangeKnown || track.start != null || track.properties.length);
+    return {
+      duration: duration > 0 ? duration : 0,
+      seek: (seek && seek.mode) || "none",
+      seekNote: (seek && seek.note) || "",
+      tracks: visible,
+    };
+  }
+
+  function detectSeek(text, engines, readOnly) {
+    if (readOnly) return { mode: "none", note: "仅可预览播放，不支持定位" };
+    const css = /@keyframes\b|animation\s*:/.test(text);
+    const waapi = /\.animate\s*\(/.test(text);
+    const motion = (engines || []).includes("motion-animate") || (engines || []).includes("motion-custom-element");
+    const motionCall = /(^|[^.\w$])animate\s*\(/.test(text);
+    if (css) return { mode: "css", note: "" };
+    if (waapi) return { mode: "waapi", note: "" };
+    if (motion && motionCall) return { mode: "motion", note: "" };
+    return { mode: "none", note: "仅可预览播放，不支持定位" };
+  }
+
   function stateSummaryFor(states, readOnly) {
     if (readOnly) return { level: "unsupported", title: "", detail: "" };
     if (states.length) return { level: "ready", title: "", detail: "" };
@@ -2313,6 +2504,9 @@
     const stateFiles = readOnlyShell ? [] : sources;
     const states = detectStates(stateFiles);
     const stateSummary = stateSummaryFor(states, readOnlyShell);
+    const timelineLinks = extractTimelineLinks(stateFiles, params);
+    const seek = detectSeek(joined, engines, readOnlyShell);
+    const timeline = buildTimeline(params, timelineLinks, seek);
     const coverage = buildCoverage(readOnlyShell, readOnlyShell ? "这是 iframe / srcdoc 外壳。可以预览，本轮不改写内部文档，也不列出图层。" : "", params, engines, joined);
     if (coverage.detail && coverage.level !== "unsupported") notices.push(coverage.detail);
     const primaryEngine = engines.find((item) => item !== "lottie" && item !== "raf") || engines[0] || "unrecognized";
@@ -2332,6 +2526,8 @@
       coverage,
       states,
       stateSummary,
+      timelineLinks,
+      timeline,
       params,
       layers,
     };
@@ -2563,6 +2759,7 @@
       selectedLayerId: payload.selectedLayerId || payload.selectedLayerID || "",
       layers: (analysis.layers || []).map((layer) => ({ id: layer.id, selector: layer.selector, matchIndex: layer.matchIndex || 0 })),
       states: analysis.states || [],
+      timeline: { seek: (analysis.timeline && analysis.timeline.seek) || "none" },
       params: (analysis.params || []).filter((param) => param.confirmed).map((param) => ({
         key: param.key,
         role: param.role,
@@ -2710,6 +2907,49 @@ if (!window.__tunerLayerReady) {
   }, true);
 }
 window.__tunerSelect(payload.selectedLayerId || "");
+function tunerAnimations() {
+  const found = [];
+  function walk(root) {
+    if (!root) return;
+    if (typeof root.getAnimations === "function") {
+      try { root.getAnimations().forEach((item) => found.push(item)); } catch (error) {}
+    }
+    if (!root.querySelectorAll) return;
+    root.querySelectorAll("*").forEach((node) => {
+      if (typeof node.getAnimations === "function") {
+        try { node.getAnimations().forEach((item) => found.push(item)); } catch (error) {}
+      }
+      if (node.shadowRoot) walk(node.shadowRoot);
+    });
+  }
+  walk(document);
+  return found;
+}
+window.__tunerSeek = (seconds) => {
+  const time = Math.max(0, Number(seconds) || 0);
+  const animations = tunerAnimations();
+  let moved = 0;
+  animations.forEach((animation) => {
+    try {
+      animation.pause();
+      animation.currentTime = time * 1000;
+      moved += 1;
+    } catch (error) {}
+  });
+  if (!moved && payload.timeline && (payload.timeline.seek === "css" || payload.timeline.seek === "waapi")) {
+    const delay = (-time) + "s";
+    tunerNodes("*").forEach((node) => {
+      try {
+        const name = getComputedStyle(node).animationName;
+        if (name && name !== "none") {
+          node.style.animationPlayState = "paused";
+          node.style.animationDelay = delay;
+        }
+      } catch (error) {}
+    });
+  }
+  return moved;
+};
 `;
   }
 
@@ -2727,6 +2967,7 @@ window.__tunerSelect(payload.selectedLayerId || "");
     parseMotionCatalog,
     collectReferences,
     analyzeItem,
+    rebuildTimeline: (payload) => buildTimeline(payload.params || [], payload.links || {}, { mode: payload.seek || "none", note: payload.seekNote || "" }),
     applyEdits,
     paramsDocument,
     buildMotionDocument,
@@ -2738,6 +2979,7 @@ window.__tunerSelect(payload.selectedLayerId || "");
   };
   api.parseCatalogsJSON = (json) => callJSON("parseCatalogs", json);
   api.analyzeItemJSON = (json) => callJSON("analyzeItem", json);
+  api.rebuildTimelineJSON = (json) => callJSON("rebuildTimeline", json);
   api.applyEditsJSON = (json) => callJSON("applyEdits", json);
   api.paramsDocumentJSON = (json) => callJSON("paramsDocument", json);
   api.buildMotionDocumentJSON = (json) => callJSON("buildMotionDocument", json);

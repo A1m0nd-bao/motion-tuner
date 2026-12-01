@@ -17,6 +17,8 @@ struct PreviewPane: View {
                     selectedLayerID: document.selectedLayerID ?? "",
                     stateToken: document.previewStateToken,
                     stateScript: document.previewStateScript,
+                    transportToken: model.transportToken,
+                    transportScript: model.transportScript,
                     onSelectLayer: { model.selectLayer($0) }
                 )
             } else {
@@ -46,6 +48,8 @@ struct PreviewWebView: NSViewRepresentable {
     var selectedLayerID: String
     var stateToken: Int
     var stateScript: String
+    var transportToken: Int
+    var transportScript: String
     var onSelectLayer: (String) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -68,10 +72,13 @@ struct PreviewWebView: NSViewRepresentable {
         context.coordinator.files.root = accessRoot
         context.coordinator.webView = webView
         context.coordinator.stateScript = stateScript
+        context.coordinator.transportScript = transportScript
         let selectionChanged = context.coordinator.selectedLayerID != selectedLayerID
         context.coordinator.selectedLayerID = selectedLayerID
         let stateChanged = context.coordinator.stateToken != stateToken
         context.coordinator.stateToken = stateToken
+        let transportChanged = context.coordinator.transportToken != transportToken
+        context.coordinator.transportToken = transportToken
         guard let accessRoot else { return }
         if context.coordinator.token != token {
             context.coordinator.token = token
@@ -79,6 +86,8 @@ struct PreviewWebView: NSViewRepresentable {
             guard let url = URL(string: "tuner://local/" + encoded) else { return }
             _ = accessRoot
             webView.load(URLRequest(url: url))
+        } else if transportChanged {
+            context.coordinator.evaluate(transportScript, on: webView)
         } else if stateChanged {
             context.coordinator.evaluate(stateScript, on: webView)
         } else if selectionChanged {
@@ -94,18 +103,25 @@ struct PreviewWebView: NSViewRepresentable {
         var selectedLayerID = ""
         var stateToken = 0
         var stateScript = ""
+        var transportToken = 0
+        var transportScript = ""
         var onSelect: (String) -> Void = { _ in }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             evaluate(script, on: webView)
             highlight(selectedLayerID, on: webView)
             evaluate(stateScript, on: webView)
+            evaluate(transportScript, on: webView)
             let current = script
             let selected = selectedLayerID
+            let transport = transportScript
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self, weak webView] in
                 guard let webView else { return }
                 webView.evaluateJavaScript(current, completionHandler: nil)
                 self?.highlight(selected, on: webView)
+                if !transport.isEmpty {
+                    webView.evaluateJavaScript(transport, completionHandler: nil)
+                }
             }
         }
 

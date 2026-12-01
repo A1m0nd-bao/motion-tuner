@@ -53,6 +53,7 @@ struct MotionParam: Codable, Equatable, Identifiable {
     var role: String
     var group: String?
     var section: String?
+    var marker: ParamMarker?
     var source: String
     var notes: String
     var confirmed: Bool
@@ -191,6 +192,8 @@ struct Analysis: Codable, Equatable {
     var coverage: Coverage
     var states: [PreviewStateControl]
     var stateSummary: StateSummary
+    var timelineLinks: TimelineLinks
+    var timeline: MotionTimeline
 }
 
 struct StateOption: Codable, Equatable, Identifiable {
@@ -219,6 +222,56 @@ struct StateSummary: Codable, Equatable {
     var level: String
     var title: String
     var detail: String
+}
+
+struct ParamMarker: Codable, Equatable {
+    var kind: String
+    var value: Double
+}
+
+struct TimelineKeyframe: Codable, Equatable, Identifiable {
+    var time: Double?
+    var local: Double?
+    var localUnit: String
+    var value: Double?
+    var paramId: String
+    var label: String
+    var id: String { paramId }
+}
+
+struct TimelineProperty: Codable, Equatable, Identifiable {
+    var id: String
+    var label: String
+    var keyframes: [TimelineKeyframe]
+}
+
+struct TimelineTrack: Codable, Equatable, Identifiable {
+    var id: String
+    var label: String
+    var start: Double?
+    var end: Double?
+    var rangeKnown: Bool
+    var loop: Bool
+    var note: String
+    var properties: [TimelineProperty]
+}
+
+struct MotionTimeline: Codable, Equatable {
+    var duration: Double
+    var seek: String
+    var seekNote: String
+    var tracks: [TimelineTrack]
+}
+
+struct TimelineShared: Codable, Equatable {
+    var key: String
+    var role: String
+}
+
+struct TimelineLinks: Codable, Equatable {
+    var uses: [String: String]
+    var loops: [String]
+    var shared: TimelineShared?
 }
 
 struct CatalogControl: Codable, Equatable {
@@ -386,6 +439,13 @@ struct PreviewRequest: Encodable {
     var analysis: Analysis
     var tag: String
     var selectedLayerID: String
+}
+
+struct TimelineRebuildRequest: Encodable {
+    var params: [MotionParam]
+    var links: TimelineLinks
+    var seek: String
+    var seekNote: String
 }
 
 enum TunerError: LocalizedError {

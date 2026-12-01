@@ -29,6 +29,15 @@ final class TunerEngine {
         try decode(Analysis.self, method: "analyzeItemJSON", request)
     }
 
+    func rebuildTimeline(_ analysis: Analysis) throws -> MotionTimeline {
+        try decode(MotionTimeline.self, method: "rebuildTimelineJSON", TimelineRebuildRequest(
+            params: analysis.params,
+            links: analysis.timelineLinks,
+            seek: analysis.timeline.seek,
+            seekNote: analysis.timeline.seekNote
+        ))
+    }
+
     func applyEdits(_ request: EditRequest) throws -> EditResult {
         try decode(EditResult.self, method: "applyEditsJSON", request)
     }

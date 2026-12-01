@@ -8,9 +8,9 @@ struct MotionTunerApp: App {
         WindowGroup {
             RootView()
                 .environmentObject(model)
-                .frame(minWidth: 1080, minHeight: 680)
+                .frame(minWidth: 1024, minHeight: 640)
         }
-        .defaultSize(width: 1280, height: 820)
+        .defaultSize(width: 1440, height: 900)
         .commands {
             CommandGroup(replacing: .newItem) { }
             CommandGroup(after: .newItem) {
