@@ -595,6 +595,14 @@ const thumbFrame = keyframe(v3Timeline, "thumb-on", "40%");
 check("v3 var duration and loop", thumb && thumb.rangeKnown && thumb.loop && Math.abs(thumb.end - 5.6) < 0.001, JSON.stringify(thumb && { end: thumb.end, loop: thumb.loop, note: thumb.note }));
 check("v3 keyframe from var", thumbFrame && Math.abs(thumbFrame.time - 2.24) < 0.001, JSON.stringify(thumbFrame));
 check("v3 seek css", v3Timeline.timeline.seek === "css" && v3Timeline.timeline.duration === 5.6);
+const multiLoop = TunerCore.analyzeItem({
+  id: "multi-loop",
+  name: "双动画",
+  files: [{ name: "box.html", role: "html", text: "<style>.box{animation:nudge 1s 1.1s both, plane-flight 2s infinite}@keyframes nudge{to{transform:translateX(1px)}}@keyframes plane-flight{to{opacity:0}}</style><div class='box'></div>" }],
+});
+const nudgeLoop = multiLoop.timeline.tracks.find((item) => item.label === "nudge");
+const planeLoop = multiLoop.timeline.tracks.find((item) => item.label === "plane-flight");
+check("infinite stays on that animation", nudgeLoop && nudgeLoop.loop === false && planeLoop && planeLoop.loop === true, JSON.stringify(multiLoop.timelineLinks));
 
 const rafOnly = TunerCore.analyzeItem({
   id: "ice",

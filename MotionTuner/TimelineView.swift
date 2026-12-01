@@ -213,7 +213,7 @@ struct TimelineView: View {
             }
             .padding(.leading, row.depth == 0 ? 6 : 18)
             .frame(width: nameWidth, height: rowHeight, alignment: .leading)
-            .background(model.focusSection == row.section && row.depth == 0 ? Color.white.opacity(0.06) : Color.clear)
+            .background(rowSelected(row) ? Color.white.opacity(0.06) : Color.clear)
         }
         .buttonStyle(.borderless)
         .foregroundStyle(EditorChrome.text)
@@ -346,6 +346,15 @@ struct TimelineView: View {
             }
         }
         return list
+    }
+
+    private func rowSelected(_ row: TimelineRow) -> Bool {
+        guard row.depth == 0 else { return false }
+        if model.focusSection == row.section { return true }
+        guard let document = model.document,
+              let selected = document.selectedLayerID,
+              let layer = document.analysis.layers.first(where: { $0.id == selected }) else { return false }
+        return layerAnimationNames(layer, analysis: document.analysis).contains(row.section)
     }
 
     private func transportButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {

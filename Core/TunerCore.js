@@ -2274,15 +2274,25 @@
     let shared = null;
     for (const file of files) {
       const text = file.text || "";
-      const animRe = /animation\s*:\s*([A-Za-z_][\w-]*)\b([^;{}]*)/g;
+      const animRe = /animation\s*:\s*([^;{}]+)/g;
       let match;
       while ((match = animRe.exec(text))) {
         if (hidden(file, match.index)) continue;
-        const name = match[1];
-        const rest = match[2] || "";
-        const variable = /var\(\s*(--[\w-]+)\s*\)/.exec(rest);
-        if (variable && !uses[name]) uses[name] = variable[1];
-        if (/\binfinite\b/.test(rest) && !loops.includes(name)) loops.push(name);
+        for (const part of splitTopComma(match[1])) {
+          const tokens = tokenizeCssList(part);
+          let name = "";
+          for (const token of tokens) {
+            if (token === "none") continue;
+            if (/^(infinite|normal|reverse|alternate|alternate-reverse|forwards|backwards|both|running|paused)$/.test(token)) continue;
+            if (parseTimeToken(token) || bezierParts(token) || EASE_KEYWORDS[token]) continue;
+            if (/^-?\d/.test(token) || token.startsWith("var(") || token.startsWith("steps(")) continue;
+            if (!name) name = token;
+          }
+          if (!name || name === "none") continue;
+          const variable = /var\(\s*(--[\w-]+)\s*\)/.exec(part);
+          if (variable && !uses[name]) uses[name] = variable[1];
+          if (/\binfinite\b/.test(part) && !loops.includes(name)) loops.push(name);
+        }
       }
       if (!shared && /\.animate\(\s*[A-Za-z_$][\w$]*\s*,\s*\{[^}]*\bduration\b/.test(text)) {
         const constant = params.find((param) => param.role === "const" && /^duration$/i.test(param.key) && secondsOf(param) != null);

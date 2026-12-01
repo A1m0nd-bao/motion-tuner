@@ -26,6 +26,7 @@ final class AppModel: ObservableObject {
     @Published var focusParamID = ""
     @Published var focusSection = ""
     @Published var focusToken = 0
+    @Published var inspectorTab = "properties"
     @Published var transportToken = 0
     @Published var transportScript = ""
 
@@ -40,6 +41,8 @@ final class AppModel: ObservableObject {
     private var busyCount = 0
     private var playTimer: Timer?
     private var keyMonitor: Any?
+    private var paramBaselines: [String: ParamValue] = [:]
+    private var layerBaselines: [String: LayerBaseline] = [:]
     private let timelineHeightKey = "timelineHeight"
     private let libraryOverrideKey = "libraryOverride"
     private let inspectorOverrideKey = "inspectorOverride"
@@ -215,11 +218,77 @@ final class AppModel: ObservableObject {
         schedulePreview()
     }
 
-    func selectLayer(_ id: String) {
-        guard var doc = document, doc.selectedLayerID != id else { return }
+    func selectLayer(_ id: String, focusing: Bool = false) {
+        inspectorTab = "properties"
+        guard var doc = document else { return }
         guard doc.analysis.layers.contains(where: { $0.id == id }) else { return }
+        if !focusing {
+            focusParamID = ""
+            focusSection = ""
+            focusToken += 1
+        }
+        guard doc.selectedLayerID != id else { return }
         doc.selectedLayerID = id
         document = doc
+    }
+
+    func clearLayerSelection(keepFocus: Bool = false) {
+        if var doc = document, doc.selectedLayerID != nil {
+            doc.selectedLayerID = nil
+            document = doc
+        }
+        if !keepFocus {
+            focusParamID = ""
+            focusSection = ""
+            focusToken += 1
+        }
+    }
+
+    func paramIsModified(_ param: MotionParam) -> Bool {
+        guard let saved = paramBaselines[param.id] else { return false }
+        return saved != param.value
+    }
+
+    func layerIsModified(_ layer: MotionLayer, field: String) -> Bool {
+        guard let saved = layerBaselines[layer.id] else { return false }
+        switch field {
+        case "x": return saved.x != layer.x
+        case "y": return saved.y != layer.y
+        case "opacity": return saved.opacity != layer.opacity
+        case "width": return saved.width != layer.width
+        case "height": return saved.height != layer.height
+        case "image": return saved.imageSrc != layer.imageSrc
+        default: return false
+        }
+    }
+
+    func resetParam(id: String) {
+        guard let original = paramBaselines[id] else { return }
+        mutate { doc in
+            guard let index = doc.analysis.params.firstIndex(where: { $0.id == id }) else { return }
+            doc.analysis.params[index].value = original
+            doc.dirty = true
+            refreshTimeline(&doc)
+        }
+        schedulePreview()
+    }
+
+    func resetLayerField(id: String, field: String) {
+        guard let saved = layerBaselines[id] else { return }
+        mutate { doc in
+            guard let index = doc.analysis.layers.firstIndex(where: { $0.id == id }) else { return }
+            switch field {
+            case "x": doc.analysis.layers[index].x = saved.x
+            case "y": doc.analysis.layers[index].y = saved.y
+            case "opacity": doc.analysis.layers[index].opacity = saved.opacity
+            case "width": doc.analysis.layers[index].width = saved.width
+            case "height": doc.analysis.layers[index].height = saved.height
+            case "image": doc.analysis.layers[index].imageSrc = saved.imageSrc
+            default: return
+            }
+            doc.dirty = true
+        }
+        schedulePreview()
     }
 
     func setLayerNumber(id: String, field: String, _ number: Double) {
@@ -366,13 +435,19 @@ final class AppModel: ObservableObject {
     }
 
     func focusTimeline(section: String, paramID: String, time: Double?) {
-        if let layer = document?.analysis.layers.first(where: { $0.label == section || $0.id == section }) {
-            selectLayer(layer.id)
-        }
+        inspectorTab = "properties"
         focusSection = section
         focusParamID = paramID
-        focusToken += 1
         if let time { seek(to: time, pause: true) }
+        if let doc = document {
+            let matches = layers(matching: section, in: doc.analysis)
+            if matches.count == 1 {
+                selectLayer(matches[0].id, focusing: true)
+            } else if matches.count == 0 || !matches.contains(where: { $0.id == document?.selectedLayerID }) {
+                clearLayerSelection(keepFocus: true)
+            }
+        }
+        focusToken += 1
     }
 
     func installTransportKeys() {
@@ -385,6 +460,12 @@ final class AppModel: ObservableObject {
                 guard self.document != nil else { return event }
                 let shift = event.modifierFlags.contains(.shift)
                 switch event.keyCode {
+                case 53:
+                    if self.document?.selectedLayerID != nil || !self.focusSection.isEmpty || !self.focusParamID.isEmpty {
+                        self.clearLayerSelection()
+                        return nil
+                    }
+                    return event
                 case 49:
                     self.togglePlayback()
                     return nil
@@ -425,6 +506,7 @@ final class AppModel: ObservableObject {
             try write(&doc, to: root, rebind: true)
             doc.dirty = false
             document = doc
+            captureBaselines(doc)
             status = "已存储源文件和 params.json。"
             schedulePreview()
         } catch {
@@ -459,6 +541,7 @@ final class AppModel: ObservableObject {
                 copy.files[index].url = appendingRelative(copy.files[index].relativePath, to: url)
             }
             document = copy
+            captureBaselines(copy)
             status = "已存储到 \(url.path)。"
             schedulePreview()
         } catch {
@@ -557,9 +640,38 @@ final class AppModel: ObservableObject {
         playhead = 0
         focusParamID = ""
         focusSection = ""
+        inspectorTab = "properties"
+        captureBaselines(document)
         self.document = document
         pushSeek()
         schedulePreview()
+    }
+
+    private struct LayerBaseline {
+        var x: Double?
+        var y: Double?
+        var opacity: Double?
+        var width: Double?
+        var height: Double?
+        var imageSrc: String
+    }
+
+    private func captureBaselines(_ document: OpenDocument) {
+        var params: [String: ParamValue] = [:]
+        for param in document.analysis.params { params[param.id] = param.value }
+        paramBaselines = params
+        var layers: [String: LayerBaseline] = [:]
+        for layer in document.analysis.layers {
+            layers[layer.id] = LayerBaseline(
+                x: layer.x,
+                y: layer.y,
+                opacity: layer.opacity,
+                width: layer.width,
+                height: layer.height,
+                imageSrc: layer.imageSrc
+            )
+        }
+        layerBaselines = layers
     }
 
     private func refreshTimeline(_ doc: inout OpenDocument) {

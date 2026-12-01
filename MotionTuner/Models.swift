@@ -479,3 +479,243 @@ func appendingRelative(_ relative: String, to root: URL) -> URL {
         url.appendingPathComponent(String(part))
     }
 }
+
+struct CSSCompound {
+    var idName: String
+    var classes: [String]
+}
+
+struct OverviewBlock: Identifiable {
+    var id: String
+    var title: String
+    var params: [MotionParam]
+}
+
+func springFamily(of param: MotionParam, among params: [MotionParam]) -> String? {
+    if let spring = param.spring { return spring }
+    if param.key == "bounce" { return "motion" }
+    if ["stiffness", "damping", "mass"].contains(param.key) { return "custom" }
+    let names = ["duration", "DUR", "DURATION"]
+    if names.contains(param.key) || names.contains(param.key.uppercased()) {
+        let confirmed = params.filter { $0.role != "literal-candidate" }
+        let hasMotion = confirmed.contains { $0.key == "bounce" }
+        let hasCustom = confirmed.contains { ["stiffness", "damping", "mass"].contains($0.key) }
+        if hasMotion && !hasCustom { return "motion" }
+    }
+    return nil
+}
+
+func paramSeconds(_ param: MotionParam) -> Double? {
+    guard let number = param.value.number else { return nil }
+    switch param.unit {
+    case "ms": return number / 1000
+    case "s", "s-css": return number
+    default: return nil
+    }
+}
+
+func parseLayerSelector(_ selector: String) -> CSSCompound {
+    if selector.hasPrefix("[id=") {
+        var name = selector
+        for token in ["[id=\"", "[id='", "\"]", "']", "]"] {
+            name = name.replacingOccurrences(of: token, with: "")
+        }
+        return CSSCompound(idName: name, classes: [])
+    }
+    return parseCompound(selector) ?? CSSCompound(idName: "", classes: [])
+}
+
+func parseCompound(_ selector: String) -> CSSCompound? {
+    var idName = ""
+    var classes: [String] = []
+    var token = ""
+    var mode: Character = " "
+    func flush() {
+        if mode == "#" && !token.isEmpty { idName = token }
+        if mode == "." && !token.isEmpty { classes.append(token) }
+        token = ""
+    }
+    for character in selector {
+        if character == "#" || character == "." {
+            flush()
+            mode = character
+        } else if isCSSIdent(character) {
+            if mode == "#" || mode == "." { token.append(character) }
+        } else {
+            flush()
+            mode = " "
+        }
+    }
+    flush()
+    if idName.isEmpty && classes.isEmpty { return nil }
+    return CSSCompound(idName: idName, classes: classes)
+}
+
+func isCSSIdent(_ character: Character) -> Bool {
+    guard let scalar = character.unicodeScalars.first, character.unicodeScalars.count == 1 else { return false }
+    let value = scalar.value
+    let digit = value >= 48 && value <= 57
+    let upper = value >= 65 && value <= 90
+    let lower = value >= 97 && value <= 122
+    return digit || upper || lower || character == "-" || character == "_"
+}
+
+func compoundMatches(_ compound: CSSCompound, layer: MotionLayer) -> Bool {
+    let owned = parseLayerSelector(layer.selector)
+    if !compound.idName.isEmpty && compound.idName != owned.idName { return false }
+    if !compound.classes.allSatisfy({ owned.classes.contains($0) }) { return false }
+    if compound.idName.isEmpty && compound.classes.isEmpty { return false }
+    return true
+}
+
+func selectorMatches(_ source: String, layer: MotionLayer) -> Bool {
+    let owned = parseLayerSelector(layer.selector)
+    if owned.idName.isEmpty && owned.classes.isEmpty { return false }
+    for chunk in source.split(separator: "；") {
+        let text = String(chunk)
+        let selectorText: String
+        if let marker = text.range(of: " · ") {
+            selectorText = String(text[marker.upperBound...])
+        } else {
+            selectorText = text
+        }
+        if selectorText.hasPrefix("@") || selectorText.hasPrefix("times") { continue }
+        for part in selectorText.split(separator: ",") {
+            let pieces = String(part).split(whereSeparator: { $0.isWhitespace })
+            guard let subject = pieces.last.map(String.init) else { continue }
+            let bare = subject.split(separator: ":").first.map(String.init) ?? subject
+            guard let compound = parseCompound(bare) else { continue }
+            if compoundMatches(compound, layer: layer) { return true }
+        }
+    }
+    return false
+}
+
+func layerNameTokens(_ layer: MotionLayer) -> [String] {
+    var tokens: [String] = []
+    let label = layer.label.trimmingCharacters(in: .whitespacesAndNewlines)
+    if label.count > 1 { tokens.append(label) }
+    let compound = parseLayerSelector(layer.selector)
+    if compound.idName.count > 1 { tokens.append(compound.idName) }
+    return tokens
+}
+
+func layerAnimationNames(_ layer: MotionLayer, analysis: Analysis) -> [String] {
+    var names: [String] = []
+    func add(_ name: String?) {
+        let trimmed = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "整体", !names.contains(trimmed) else { return }
+        names.append(trimmed)
+    }
+    let tokens = layerNameTokens(layer)
+    for param in analysis.params {
+        if param.role == "literal-candidate" { continue }
+        if springFamily(of: param, among: analysis.params) != nil { continue }
+        if selectorMatches(param.source, layer: layer) { add(param.section) }
+        if let section = param.section, tokens.contains(section) { add(section) }
+    }
+    let order = analysis.timeline.tracks.map(\.label)
+    return names.sorted { lhs, rhs in
+        let left = order.firstIndex(of: lhs) ?? Int.max
+        let right = order.firstIndex(of: rhs) ?? Int.max
+        if left != right { return left < right }
+        return (names.firstIndex(of: lhs) ?? 0) < (names.firstIndex(of: rhs) ?? 0)
+    }
+}
+
+func paramsForAnimation(_ name: String, analysis: Analysis) -> [MotionParam] {
+    var list = analysis.params.filter { param in
+        param.role != "literal-candidate"
+            && springFamily(of: param, among: analysis.params) == nil
+            && (param.section ?? "") == name
+    }
+    if let key = analysis.timelineLinks.uses[name],
+       let extra = analysis.params.first(where: { $0.key == key && $0.role == "css-var" }),
+       springFamily(of: extra, among: analysis.params) == nil,
+       !list.contains(where: { $0.id == extra.id }) {
+        list.insert(extra, at: 0)
+    }
+    return list
+}
+
+func layerParams(_ layer: MotionLayer, analysis: Analysis) -> [MotionParam] {
+    var seen = Set<String>()
+    var result: [MotionParam] = []
+    func take(_ param: MotionParam) {
+        if param.role == "literal-candidate" { return }
+        if springFamily(of: param, among: analysis.params) != nil { return }
+        if seen.contains(param.id) { return }
+        seen.insert(param.id)
+        result.append(param)
+    }
+    for name in layerAnimationNames(layer, analysis: analysis) {
+        for param in paramsForAnimation(name, analysis: analysis) { take(param) }
+    }
+    for param in analysis.params where selectorMatches(param.source, layer: layer) {
+        take(param)
+    }
+    return result
+}
+
+func layers(matching section: String, in analysis: Analysis) -> [MotionLayer] {
+    guard !section.isEmpty, section != "整体" else { return [] }
+    return analysis.layers.filter { layerAnimationNames($0, analysis: analysis).contains(section) }
+}
+
+func attachedParamIDs(_ analysis: Analysis) -> Set<String> {
+    var ids = Set<String>()
+    for layer in analysis.layers {
+        for param in layerParams(layer, analysis: analysis) { ids.insert(param.id) }
+    }
+    return ids
+}
+
+func overviewParamBlocks(_ analysis: Analysis) -> [OverviewBlock] {
+    let attached = attachedParamIDs(analysis)
+    let loose = analysis.params.filter { param in
+        param.role != "literal-candidate"
+            && springFamily(of: param, among: analysis.params) == nil
+            && !attached.contains(param.id)
+    }
+    var order: [String] = []
+    var buckets: [String: [MotionParam]] = [:]
+    for param in loose {
+        let title = (param.section?.isEmpty == false ? param.section! : "整体")
+        if buckets[title] == nil {
+            order.append(title)
+            buckets[title] = []
+        }
+        buckets[title, default: []].append(param)
+    }
+    if var whole = buckets["整体"] {
+        var moved = Set<String>()
+        let uses = analysis.timelineLinks.uses
+        for name in order where name != "整体" && buckets[name] != nil {
+            guard let key = uses[name] else { continue }
+            let users = uses.filter { $0.value == key }.map(\.key)
+            let looseUsers = users.filter { buckets[$0] != nil }
+            guard looseUsers.count == 1, looseUsers[0] == name else { continue }
+            guard let extra = whole.first(where: { $0.key == key && $0.role == "css-var" && !moved.contains($0.id) }) else { continue }
+            buckets[name, default: []].insert(extra, at: 0)
+            moved.insert(extra.id)
+        }
+        whole.removeAll { moved.contains($0.id) }
+        if whole.isEmpty {
+            buckets["整体"] = nil
+            order.removeAll { $0 == "整体" }
+        } else {
+            buckets["整体"] = whole
+        }
+    }
+    let trackOrder = analysis.timeline.tracks.map(\.label)
+    let sorted = order.sorted { lhs, rhs in
+        let left = trackOrder.firstIndex(of: lhs) ?? Int.max
+        let right = trackOrder.firstIndex(of: rhs) ?? Int.max
+        if left != right { return left < right }
+        return (order.firstIndex(of: lhs) ?? 0) < (order.firstIndex(of: rhs) ?? 0)
+    }
+    return sorted.compactMap { title in
+        guard let params = buckets[title], !params.isEmpty else { return nil }
+        return OverviewBlock(id: title, title: title, params: params)
+    }
+}

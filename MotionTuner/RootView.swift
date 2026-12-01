@@ -50,7 +50,7 @@ struct RootView: View {
             if inspector {
                 separator
                 InspectorView()
-                    .frame(width: 292)
+                    .frame(width: 336)
                     .frame(maxHeight: .infinity)
             }
         }
