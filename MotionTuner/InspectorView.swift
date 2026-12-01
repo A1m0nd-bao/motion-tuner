@@ -167,7 +167,7 @@ struct InspectorView: View {
             durationBlock(document)
             if !analysis.states.isEmpty || !analysis.stateSummary.title.isEmpty {
                 InspectorGroup(title: "状态", expanded: expandedBinding("状态")) {
-                    stateBody(document, editable: editable)
+                    stateBody(document)
                 }
             }
             if !motion.isEmpty {
@@ -199,7 +199,7 @@ struct InspectorView: View {
                 InspectorGroup(title: block.title, expanded: expandedBinding("section:" + block.id, defaultOpen: block.params.count <= 8)) {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(block.params) { param in
-                            paramRow(param, compact: false, editable: editable)
+                            paramRow(param, compact: isTransform(param), editable: editable, caption: rowCaption(param, analysis: analysis, includeSection: !isTransform(param)))
                         }
                     }
                 }
@@ -244,14 +244,59 @@ struct InspectorView: View {
                     .font(.caption)
                     .foregroundStyle(EditorChrome.muted)
             }
+            Text("只读")
+                .font(.caption2)
+                .foregroundStyle(EditorChrome.muted)
             Text(totalDurationNote(document))
+                .font(.caption2)
+                .foregroundStyle(EditorChrome.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            derivedBlock(document.analysis, section: nil)
+        }
+    }
+
+    @ViewBuilder
+    private func derivedBlock(_ analysis: Analysis, section: String?) -> some View {
+        let items = analysis.timelineLinks.derived.filter { section == nil || $0.section == section }
+        if !items.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                if section == nil {
+                    Text("跟随主时长")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(EditorChrome.muted)
+                }
+                ForEach(items) { item in
+                    derivedRow(item, analysis: analysis)
+                }
+            }
+        }
+    }
+
+    private func derivedRow(_ item: DerivedDuration, analysis: Analysis) -> some View {
+        let seconds = derivedSeconds(item, analysis: analysis)
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Text(item.label)
+                    .font(.system(size: 12))
+                Spacer(minLength: 8)
+                Text(seconds == nil ? "—" : displayNumber(seconds ?? 0, unit: "s"))
+                    .font(.system(size: 12, design: .monospaced))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(EditorChrome.canvas, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(EditorChrome.line, lineWidth: 1))
+                Text("秒")
+                    .font(.caption)
+                    .foregroundStyle(EditorChrome.muted)
+            }
+            Text(item.note)
                 .font(.caption2)
                 .foregroundStyle(EditorChrome.muted)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    private func stateBody(_ document: OpenDocument, editable: Bool) -> some View {
+    private func stateBody(_ document: OpenDocument) -> some View {
         let states = document.analysis.states
         return VStack(alignment: .leading, spacing: 8) {
             if states.isEmpty {
@@ -266,24 +311,12 @@ struct InspectorView: View {
                     }
                 }
             } else {
+                Text("点一个状态只改预览，不写源文件。")
+                    .font(.caption2)
+                    .foregroundStyle(EditorChrome.muted)
                 ForEach(states) { control in
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(control.title)
-                            .font(.caption)
-                            .foregroundStyle(EditorChrome.muted)
-                        HStack(spacing: 8) {
-                            ForEach(control.options) { option in
-                                Button(option.label) {
-                                    model.applyState(controlID: control.id, optionID: option.id)
-                                }
-                                .disabled(!editable)
-                            }
-                        }
-                        if !control.note.isEmpty {
-                            Text(control.note)
-                                .font(.caption2)
-                                .foregroundStyle(EditorChrome.muted)
-                        }
+                    StateSwitch(control: control, activeID: model.activePreviewStates[control.id] ?? "") { optionID in
+                        model.applyState(controlID: control.id, optionID: optionID)
                     }
                 }
             }
@@ -672,9 +705,10 @@ struct InspectorView: View {
                                     .foregroundStyle(EditorChrome.muted)
                                     .textSelection(.enabled)
                             }
-                            if param.confirmed {
-                                paramRow(param, compact: false, editable: editable)
-                            }
+                            Text(param.confirmed ? "已勾选，存储时会写回。" : "未确认。数值可以改，勾选后才写回源文件。")
+                                .font(.caption2)
+                                .foregroundStyle(EditorChrome.muted)
+                            paramRow(param, compact: false, editable: editable, caption: param.confirmed ? "" : "未确认")
                         }
                         .padding(8)
                         .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
@@ -717,7 +751,7 @@ struct InspectorView: View {
                 range: unitAllowsSlider(param),
                 step: param.step ?? (param.unit == "ms" ? 1 : 0.01),
                 unit: param.unit,
-                unitTitle: param.unitTitle,
+                unitTitle: shownUnitTitle(param),
                 modified: model.paramIsModified(param),
                 keyframed: isTransform(param),
                 editable: editable,
@@ -756,8 +790,9 @@ struct InspectorView: View {
             paramRow(param, compact: true, editable: editable)
         }
         ForEach(durations) { param in
-            paramRow(param, compact: true, editable: editable, caption: durations.count > 1 ? param.label : "")
+            paramRow(param, compact: true, editable: editable, caption: rowCaption(param, analysis: analysis, includeSection: false, fallback: durations.count > 1 ? param.label : ""))
         }
+        derivedBlock(analysis, section: name)
         ForEach(staggers) { param in
             paramRow(param, compact: true, editable: editable)
         }
@@ -777,6 +812,9 @@ struct InspectorView: View {
             Text("循环")
                 .font(.system(size: 12))
             Spacer()
+            Text("只读")
+                .font(.caption2)
+                .foregroundStyle(EditorChrome.muted)
             LoopControl(on: on)
         }
         .padding(.horizontal, 8)
@@ -848,7 +886,7 @@ struct InspectorView: View {
     }
 
     private func totalDurationNote(_ document: OpenDocument) -> String {
-        var parts = ["来自时间轴最长轨道。"]
+        var parts = ["只读。由各轨道结束时间取最长，没有单独的总时长字段可写回。"]
         if let catalog = document.catalogDuration {
             parts.append("目录时长 \(displayNumber(catalog, unit: "s")) 秒。")
             var names: [String] = []
@@ -907,6 +945,8 @@ struct InspectorView: View {
         let label = param.label
         if label.contains("位移 x") { return "位移 x" }
         if label.contains("位移 y") { return "位移 y" }
+        if label.contains("缩放 x") { return "缩放 x" }
+        if label.contains("缩放 y") { return "缩放 y" }
         if label.contains("缩放") { return "缩放" }
         if label.contains("旋转") { return "旋转" }
         if label.contains("不透明度") || label.contains("透明度") { return "不透明度" }
@@ -937,9 +977,52 @@ struct InspectorView: View {
         params.filter { ranks.contains(transformRank($0)) }.sorted(by: transformSort)
     }
 
-    private func keyframeCaption(_ param: MotionParam) -> String {
+    private func shownUnitTitle(_ param: MotionParam) -> String {
+        if isTransform(param) {
+            if param.label.contains("不透明度") || param.label.contains("透明度") { return "0–1" }
+            if param.label.contains("缩放") && (param.unit == "unitless" || param.unit.isEmpty) { return "倍" }
+        }
+        return param.unitTitle
+    }
+
+    private func rowCaption(_ param: MotionParam, analysis: Analysis, includeSection: Bool, fallback: String = "") -> String {
         var bits: [String] = []
-        if let section = param.section, !section.isEmpty, section != "整体" { bits.append(section) }
+        if isTransform(param) {
+            let place = keyframeCaption(param, includeSection: includeSection)
+            if !place.isEmpty { bits.append(place) }
+        } else if !fallback.isEmpty {
+            bits.append(fallback)
+        }
+        let link = linkCaption(param, analysis: analysis)
+        if !link.isEmpty { bits.append(link) }
+        return bits.joined(separator: "\n")
+    }
+
+    private func linkCaption(_ param: MotionParam, analysis: Analysis) -> String {
+        if param.role == "css-var" {
+            let users = analysis.timelineLinks.uses.filter { $0.value == param.key }.map(\.key).sorted()
+            if !users.isEmpty, let seconds = paramSeconds(param) {
+                return users.joined(separator: "、") + " 的时长跟随这个变量，现在 " + displayNumber(seconds, unit: "s") + " 秒。"
+            }
+        }
+        let followers = analysis.timelineLinks.derived.filter { $0.mainKey == param.key && $0.mainRole == param.role && $0.kind == "duration" }
+        if followers.isEmpty { return "" }
+        if followers.count > 3 {
+            return "主时长。\(followers.count) 条时长跟随它，秒数在上方「跟随主时长」。"
+        }
+        let bits = followers.map { item -> String in
+            let factor = "× " + displayNumber(item.factor, unit: "")
+            if let seconds = derivedSeconds(item, analysis: analysis) {
+                return item.label + " " + factor + " = " + displayNumber(seconds, unit: "s") + " 秒"
+            }
+            return item.label + " " + factor
+        }
+        return "主时长。跟随：" + bits.joined(separator: "；")
+    }
+
+    private func keyframeCaption(_ param: MotionParam, includeSection: Bool = true) -> String {
+        var bits: [String] = []
+        if includeSection, let section = param.section, !section.isEmpty, section != "整体" { bits.append(section) }
         if let marker = param.marker {
             switch marker.kind {
             case "percent": bits.append(displayNumber(marker.value, unit: "") + "%")
@@ -1035,6 +1118,42 @@ private struct InspectorGroup<Content: View>: View {
             .buttonStyle(.plain)
             if expanded {
                 content
+            }
+        }
+    }
+}
+
+struct StateSwitch: View {
+    var control: PreviewStateControl
+    var activeID: String
+    var onSelect: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(control.title)
+                .font(.caption)
+                .foregroundStyle(EditorChrome.muted)
+            ScrollView(.horizontal) {
+                HStack(spacing: 6) {
+                    ForEach(control.options) { option in
+                        let on = option.id == activeID
+                        Button(option.label) { onSelect(option.id) }
+                            .buttonStyle(.plain)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(on ? Color.black.opacity(0.85) : EditorChrome.text)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(on ? Color.accentColor : EditorChrome.canvas, in: RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(on ? Color.accentColor : EditorChrome.line, lineWidth: 1))
+                    }
+                }
+            }
+            .scrollIndicators(.hidden)
+            if !control.note.isEmpty {
+                Text(control.note)
+                    .font(.caption2)
+                    .foregroundStyle(EditorChrome.muted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }

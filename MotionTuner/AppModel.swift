@@ -29,6 +29,7 @@ final class AppModel: ObservableObject {
     @Published var inspectorTab = "properties"
     @Published var transportToken = 0
     @Published var transportScript = ""
+    @Published var activePreviewStates: [String: String] = [:]
 
     let engine: TunerEngine?
     private let site = URL(string: "https://a1m0nd-bao.github.io/loci-motion-preview/")!
@@ -551,9 +552,37 @@ final class AppModel: ObservableObject {
     }
 
     func applyState(controlID: String, optionID: String) {
+        activePreviewStates[controlID] = optionID
         mutate { doc in
             doc.previewStateToken += 1
             doc.previewStateScript = "window.__tunerApplyState && window.__tunerApplyState(\(jsLiteral(controlID)), \(jsLiteral(optionID)))"
+        }
+    }
+
+    func moveKeyframe(paramID: String, to time: Double, commit: Bool) {
+        guard let engine, document?.analysis.readOnly != true else { return }
+        guard var doc = document else { return }
+        do {
+            let result = try engine.retargetKeyframe(KeyframeMoveRequest(
+                params: doc.analysis.params,
+                links: doc.analysis.timelineLinks,
+                paramId: paramID,
+                time: time
+            ))
+            guard result.moved else {
+                if commit, !result.reason.isEmpty { status = result.reason }
+                return
+            }
+            doc.analysis.params = result.params
+            doc.dirty = true
+            refreshTimeline(&doc)
+            document = doc
+            if commit {
+                status = "关键帧时间已改。存储后写回分段。"
+                schedulePreview()
+            }
+        } catch {
+            if commit { errorMessage = "关键帧没有移动：\(error.localizedDescription)" }
         }
     }
 
@@ -700,6 +729,7 @@ final class AppModel: ObservableObject {
     private func adopt(_ document: OpenDocument) {
         stopPlayback()
         playhead = 0
+        activePreviewStates = [:]
         focusParamID = ""
         focusSection = ""
         inspectorTab = "properties"

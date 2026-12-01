@@ -532,7 +532,7 @@ const valued = TunerCore.analyzeItem({
 });
 check("value states", valued.states.some((item) => item.title === "状态" && item.options.map((option) => option.label).join("/") === "加号/不可发送/可发送"));
 const preview = TunerCore.applyPreview({ analysis: toggle, tag: "sipplay-pin-toggle", selectedLayerID: "" });
-check("preview state hook", preview.includes("__tunerApplyState") && preview.includes("sipplay-pin-toggle") && preview.includes("__remove__"));
+check("preview state hook", preview.includes("__tunerApplyState") && preview.includes("__tunerPendingState") && preview.includes("sipplay-pin-toggle") && preview.includes("__remove__"));
 check("state does not edit source", TunerCore.applyEdits({ analysis: toggle, files: [{ name: "pin.js", role: "script", text: "const tag='sipplay-pin-toggle'; class Pin extends HTMLElement { static observedAttributes=['active','duration','label']; get active(){return this.hasAttribute('active')} attributeChangedCallback(){this.apply(false)} apply(){} } customElements.define(tag, Pin);" }] }).files[0].changed === false);
 if (live && fs.existsSync(path.join(research, "paid.html"))) {
   const paidLive = TunerCore.analyzeItem({ id: "sipplay-paid-reward", name: "付费", files: [{ name: "paid.html", role: "html", text: read("paid.html") }] });
@@ -636,6 +636,72 @@ if (live && fs.existsSync(path.join(research, "cheers.html"))) {
   const cup = keyframe(cheersLive, "左杯", "offset 0.22");
   check("live cheers offset", cheersLive.timeline.seek === "waapi" && cup && Math.abs(cup.time - 3.9 * 0.22) < 0.02, JSON.stringify(cup && { time: cup.time, seek: cheersLive.timeline.seek }));
 }
+
+console.log("duration links, keyframe drag, layer classes");
+const linked = TunerCore.analyzeItem({
+  id: "linked",
+  name: "加号",
+  files: [{ name: "plus.js", role: "script", text: "class Plus extends HTMLElement { static observedAttributes=['duration','value']; get duration(){return Math.min(1.2, Math.max(.2, Number(this.getAttribute('duration')) || .36));} apply(){ const d = this.duration; for (const key of ['shape','inkOpacity','readyAmount']) { animate(this[key], 1, { duration: key === 'shape' ? d : d * .7, delay: key === 'inkOpacity' ? d * .15 : 0 }); } } } customElements.define('sipplay-plus', Plus);" }],
+});
+const linkedMain = linked.params.find((item) => item.key === "duration" && item.role === "attribute");
+const shapeLink = linked.timelineLinks.derived.find((item) => item.section === "shape" && item.kind === "duration");
+const inkLink = linked.timelineLinks.derived.find((item) => item.section === "inkOpacity" && item.kind === "duration");
+const readyLink = linked.timelineLinks.derived.find((item) => item.section === "readyAmount" && item.kind === "duration");
+const inkDelay = linked.timelineLinks.derived.find((item) => item.section === "inkOpacity" && item.kind === "delay");
+check("main duration stays the attribute", linkedMain && linkedMain.value === 0.36 && linkedMain.unit === "s");
+check("shape follows the whole main duration", shapeLink && shapeLink.factor === 1 && shapeLink.mainKey === "duration");
+check("other keys follow 0.7", inkLink && inkLink.factor === 0.7 && readyLink && readyLink.factor === 0.7, JSON.stringify(linked.timelineLinks.derived));
+check("conditional delay is shown, not invented as its own literal", inkDelay && Math.abs(inkDelay.factor - 0.15) < 1e-9);
+check("expression is not rewritten", TunerCore.applyEdits({ analysis: linked, files: [{ name: "plus.js", role: "script", text: "duration: key === 'shape' ? d : d * .7" }] }).files[0].text.includes("d * .7"));
+const shapeTrack = linked.timeline.tracks.find((item) => item.label === "shape");
+const inkTrack = linked.timeline.tracks.find((item) => item.label === "inkOpacity");
+check("linked tracks use the main seconds", shapeTrack && Math.abs(shapeTrack.end - 0.36) < 0.001 && inkTrack && Math.abs(inkTrack.end - 0.36 * 0.7) < 0.001, JSON.stringify({ shape: shapeTrack && shapeTrack.end, ink: inkTrack && inkTrack.end }));
+if (linkedMain) linkedMain.value = 0.5;
+const linkedRebuilt = TunerCore.rebuildTimeline({ params: linked.params, links: linked.timelineLinks, seek: "none", seekNote: "" });
+const shapeMoved = linkedRebuilt.tracks.find((item) => item.label === "shape");
+const inkMoved = linkedRebuilt.tracks.find((item) => item.label === "inkOpacity");
+check("changing main duration updates derived tracks", shapeMoved && Math.abs(shapeMoved.end - 0.5) < 0.001 && inkMoved && Math.abs(inkMoved.end - 0.35) < 0.001, JSON.stringify({ shape: shapeMoved && shapeMoved.end, ink: inkMoved && inkMoved.end }));
+
+const bridged = TunerCore.analyzeItem({
+  id: "plane",
+  name: "纸飞机",
+  files: [{ name: "plane.js", role: "script", text: "class Plane extends HTMLElement { static observedAttributes=['duration']; constructor(){this.attachShadow({mode:'open'}).innerHTML='<style>.playing svg{animation:plane-flight var(--duration) both}@keyframes plane-flight{0%{transform:translate(0,0) scale(1);opacity:1}15%{transform:translate(-1.1px,1.1px) scale(.94);opacity:1}40%{transform:translate(18px,-18px) scale(.86);opacity:0}}</style><svg></svg>';} sync(){this.style.setProperty('--duration', \"${Math.max(.35,Math.min(2,Number(this.getAttribute('duration')) || .76))}s\");} } customElements.define('sipplay-paper-plane', Plane);" }],
+});
+const flight = bridged.timelineLinks.derived.find((item) => item.section === "plane-flight");
+const flightTrack = bridged.timeline.tracks.find((item) => item.label === "plane-flight");
+const flightScale = bridged.params.find((item) => item.section === "plane-flight" && item.label.includes("缩放") && item.value === 0.94);
+const flightMove = bridged.params.find((item) => item.section === "plane-flight" && item.label.includes("位移 x") && item.value === -1.1);
+const flightOpacity = bridged.params.find((item) => item.section === "plane-flight" && item.label.includes("不透明度") && item.value === 0);
+check("css var duration follows the attribute", flight && flight.factor === 1 && flight.mainRole === "attribute" && flightTrack && Math.abs(flightTrack.end - 0.76) < 0.001, JSON.stringify({ flight, end: flightTrack && flightTrack.end }));
+check("keyframe scale rotate translate opacity stay numeric", flightScale && flightScale.unit === "unitless" && flightMove && flightMove.unit === "px" && flightOpacity && flightOpacity.unit === "unitless");
+const starOnly = TunerCore.analyzeItem({
+  id: "icons",
+  name: "图标",
+  files: [{ name: "icons.js", role: "script", text: "const items=[{label:\"首页\", duration:0.56},{label:\"聊天\", duration:0.64}];" }],
+});
+check("independent durations are not linked", starOnly.timelineLinks.derived.length === 0, JSON.stringify(starOnly.timelineLinks.derived));
+
+const dragSource = "<style>.box{animation:nudge 1s both}@keyframes nudge{0%{transform:translateX(0)}18%{transform:translateX(4px)}100%{transform:translateX(0)}}</style><div class='box'></div>";
+const dragItem = TunerCore.analyzeItem({ id: "drag", name: "拖动", files: [{ name: "drag.html", role: "html", text: dragSource }] });
+const dragFrame = keyframe(dragItem, "nudge", "18%");
+const dragged = TunerCore.retargetKeyframe({ params: dragItem.params, links: dragItem.timelineLinks, paramId: dragFrame.paramId, time: 0.5 });
+const draggedSegment = dragged.params.find((item) => item.group === "segment" && item.section === "nudge" && Math.abs(item.value - 50) < 0.001);
+const draggedMarker = dragged.params.find((item) => item.key + "\u001f" + item.role === dragFrame.paramId);
+check("drag moves the percent stop", dragged.moved && draggedSegment && draggedMarker && draggedMarker.marker && Math.abs(draggedMarker.marker.value - 50) < 0.001, JSON.stringify({ moved: dragged.moved, reason: dragged.reason, segment: draggedSegment && draggedSegment.value, marker: draggedMarker && draggedMarker.marker }));
+const draggedWrite = TunerCore.applyEdits({ analysis: Object.assign({}, dragItem, { params: dragged.params }), files: [{ name: "drag.html", role: "html", text: dragSource }] });
+check("drag writes the percent", draggedWrite.files[0].text.includes("50%") && !draggedWrite.files[0].text.includes("18%"), draggedWrite.files[0].text.match(/keyframes nudge\{[^}]+\}/)?.[0]);
+const refused = TunerCore.retargetKeyframe({ params: dragItem.params, links: dragItem.timelineLinks, paramId: "missing\u001ftransform", time: 0.2 });
+check("drag without a stop does not invent one", refused.moved === false && /不会写回|没有/.test(refused.reason));
+
+const classed = TunerCore.analyzeItem({
+  id: "classed",
+  name: "图层",
+  files: [{ name: "layer.html", role: "html", text: "<style>\n.card{top:8px}\n</style><div id='gem' class='card'></div><script>animate(this.house,{scale:[1,0.5]},{times:[0,1]})</script><div id='house'></div>" }],
+});
+const gemLayer = classed.layers.find((item) => item.selector.includes("#gem"));
+const houseScale = classed.params.find((item) => item.group === "transform" && item.label.includes("缩放"));
+check("id keeps its class in the selector", gemLayer && gemLayer.selector === "#gem.card" && gemLayer.y === 8, JSON.stringify(gemLayer && { selector: gemLayer.selector, y: gemLayer.y }));
+check("script target is cited for the layer", houseScale && houseScale.source.includes("#house") && houseScale.source.includes(".house"), houseScale && houseScale.source);
 
 console.log("number catalog");
 const numbering = JSON.parse(fs.readFileSync(path.join(root, "MotionTuner", "catalog.json"), "utf8"));

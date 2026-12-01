@@ -268,10 +268,22 @@ struct TimelineShared: Codable, Equatable {
     var role: String
 }
 
+struct DerivedDuration: Codable, Equatable, Identifiable {
+    var id: String
+    var section: String
+    var kind: String
+    var factor: Double
+    var mainKey: String
+    var mainRole: String
+    var label: String
+    var note: String
+}
+
 struct TimelineLinks: Codable, Equatable {
     var uses: [String: String]
     var loops: [String]
     var shared: TimelineShared?
+    var derived: [DerivedDuration]
 }
 
 struct CatalogControl: Codable, Equatable {
@@ -475,6 +487,19 @@ struct TimelineRebuildRequest: Encodable {
     var seekNote: String
 }
 
+struct KeyframeMoveRequest: Encodable {
+    var params: [MotionParam]
+    var links: TimelineLinks
+    var paramId: String
+    var time: Double
+}
+
+struct KeyframeMoveResult: Decodable {
+    var params: [MotionParam]
+    var moved: Bool
+    var reason: String
+}
+
 enum TunerError: LocalizedError {
     case message(String)
 
@@ -543,6 +568,12 @@ func springFamily(of param: MotionParam, among params: [MotionParam]) -> String?
         if hasMotion && !hasCustom { return "motion" }
     }
     return nil
+}
+
+func derivedSeconds(_ item: DerivedDuration, analysis: Analysis) -> Double? {
+    guard let main = analysis.params.first(where: { $0.key == item.mainKey && $0.role == item.mainRole }),
+          let seconds = paramSeconds(main) else { return nil }
+    return seconds * item.factor
 }
 
 func paramSeconds(_ param: MotionParam) -> Double? {

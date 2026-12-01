@@ -42,6 +42,10 @@ final class TunerEngine {
         ))
     }
 
+    func retargetKeyframe(_ request: KeyframeMoveRequest) throws -> KeyframeMoveResult {
+        try decode(KeyframeMoveResult.self, method: "retargetKeyframeJSON", request)
+    }
+
     func applyEdits(_ request: EditRequest) throws -> EditResult {
         try decode(EditResult.self, method: "applyEditsJSON", request)
     }
