@@ -248,7 +248,6 @@ struct TimelineView: View {
     }
 
     @ViewBuilder
-    @ViewBuilder
     private func bar(_ row: TimelineRow, width: CGFloat, duration: Double) -> some View {
         if row.depth == 0 {
             let spanTime = duration > 0 ? duration : 1
