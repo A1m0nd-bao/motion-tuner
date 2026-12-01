@@ -18,42 +18,70 @@ struct LibraryView: View {
                         .padding(.vertical, 2)
                     }
                 }
+                let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !needle.isEmpty && model.groups.allSatisfy({ filtered($0.items).isEmpty }) {
+                    Text("没有匹配的条目")
+                        .foregroundStyle(.secondary)
+                }
                 ForEach(model.groups) { group in
-                    Section(group.title) {
-                        let items = filtered(group.items)
-                        if items.isEmpty {
-                            Text("没有匹配的条目")
-                                .foregroundStyle(.secondary)
-                        } else {
-                            ForEach(items, id: \.listID) { item in
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(item.name)
-                                        .lineLimit(2)
-                                    HStack(spacing: 6) {
-                                        if !item.category.isEmpty {
-                                            Text(item.category)
-                                        }
-                                        if let size = item.size, !size.isEmpty {
-                                            Text(size)
-                                        }
-                                    }
-                                    .font(.caption)
+                    let items = filtered(group.items)
+                    if !needle.isEmpty && items.isEmpty {
+                        EmptyView()
+                    } else {
+                        Section(group.title) {
+                            if items.isEmpty {
+                                Text("没有匹配的条目")
                                     .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    if let hint = item.readOnlyHint, !hint.isEmpty {
-                                        Text(hint)
+                            } else {
+                                ForEach(items, id: \.listID) { item in
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.listTitle)
+                                            .lineLimit(2)
+                                        if !item.category.isEmpty || item.size?.isEmpty == false || item.aliasOf?.isEmpty == false {
+                                            HStack(spacing: 6) {
+                                                if !item.category.isEmpty {
+                                                    Text(item.category)
+                                                }
+                                                if let size = item.size, !size.isEmpty {
+                                                    Text(size)
+                                                }
+                                                if let alias = item.aliasOf, !alias.isEmpty {
+                                                    Text("别名 · 同 \(alias)")
+                                                }
+                                            }
                                             .font(.caption)
-                                            .foregroundStyle(.orange)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                        }
+                                        if let label = item.supportLabel, !label.isEmpty {
+                                            Text(label)
+                                                .font(.caption)
+                                                .foregroundStyle(.orange)
+                                        }
+                                        if let hint = item.readOnlyHint, !hint.isEmpty {
+                                            Text(hint)
+                                                .font(.caption)
+                                                .foregroundStyle(.orange)
+                                        }
                                     }
-                                }
-                                .tag(item.listID)
-                                .padding(.vertical, 3)
-                                .contentShape(Rectangle())
-                                .simultaneousGesture(TapGesture().onEnded {
-                                    model.openFromSelection(item.listID)
-                                })
-                                .contextMenu {
-                                    Button("拉取并打开") { Task { await model.pull(item) } }
+                                    .tag(item.listID)
+                                    .padding(.vertical, 3)
+                                    .contentShape(Rectangle())
+                                    .simultaneousGesture(TapGesture().onEnded {
+                                        if item.isLookupOnly {
+                                            model.revealLookup(item, force: true)
+                                        } else {
+                                            model.openFromSelection(item.listID)
+                                        }
+                                    })
+                                    .contextMenu {
+                                        if item.isLookupOnly {
+                                            Button("在浏览器打开预览") { model.revealLookup(item, force: true) }
+                                                .disabled(!item.hasPreviewPage)
+                                        } else {
+                                            Button("拉取并打开") { Task { await model.pull(item) } }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -61,7 +89,7 @@ struct LibraryView: View {
                 }
             }
             .listStyle(.sidebar)
-            .searchable(text: $query, prompt: "搜索名称或分类")
+            .searchable(text: $query, prompt: "搜索编号、名称或 id")
             .onChange(of: model.selectedListID) { _, newID in
                 guard let newID else { return }
                 model.openFromSelection(newID)
@@ -74,8 +102,13 @@ struct LibraryView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button("刷新目录") { Task { await model.refreshCatalogs() } }
-                    Button("拉取并打开") { model.pullSelected() }
-                        .disabled(model.selectedItem == nil)
+                    if model.selectedItem?.isLookupOnly == true {
+                        Button("在浏览器打开预览") { model.revealSelectedLookup() }
+                            .disabled(model.selectedItem?.hasPreviewPage != true)
+                    } else {
+                        Button("拉取并打开") { model.pullSelected() }
+                            .disabled(model.selectedItem == nil)
+                    }
                 }
                 Button("更改存放文件夹") { model.chooseWorkFolder() }
                 Text(model.workFolderDisplay.isEmpty ? "~/Desktop/动效调参" : model.workFolderDisplay)
@@ -94,9 +127,13 @@ struct LibraryView: View {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !needle.isEmpty else { return items }
         return items.filter { item in
-            item.name.localizedCaseInsensitiveContains(needle)
+            item.listTitle.localizedCaseInsensitiveContains(needle)
+                || item.name.localizedCaseInsensitiveContains(needle)
+                || (item.catalogTitle ?? "").localizedCaseInsensitiveContains(needle)
+                || (item.catalogNumber ?? "").localizedCaseInsensitiveContains(needle)
                 || item.id.localizedCaseInsensitiveContains(needle)
                 || item.category.localizedCaseInsensitiveContains(needle)
+                || (item.aliasOf ?? "").localizedCaseInsensitiveContains(needle)
         }
     }
 }

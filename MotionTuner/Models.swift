@@ -307,8 +307,30 @@ struct CatalogItem: Codable, Equatable, Identifiable {
     var readOnlyHint: String?
     var docs: String?
     var listedInReleaseV1: Bool?
+    var catalogNumber: String?
+    var catalogTitle: String?
+    var numberStatus: String?
+    var aliasOf: String?
+    var previewPage: String?
+    var lookupOnly: Bool?
+    var supportLabel: String?
 
     var listID: String { group + "/" + id }
+
+    var isLookupOnly: Bool { lookupOnly == true }
+
+    var hasPreviewPage: Bool {
+        guard let previewPage else { return false }
+        return !previewPage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var listTitle: String {
+        let title = (catalogTitle?.isEmpty == false) ? catalogTitle! : name
+        if let catalogNumber, !catalogNumber.isEmpty {
+            return catalogNumber + " " + title
+        }
+        return title
+    }
 }
 
 struct CatalogGroup: Codable, Equatable, Identifiable {
@@ -441,6 +463,11 @@ struct PreviewRequest: Encodable {
     var selectedLayerID: String
 }
 
+struct NumberOverlayRequest: Encodable {
+    var index: CatalogIndex
+    var catalogJSON: String
+}
+
 struct TimelineRebuildRequest: Encodable {
     var params: [MotionParam]
     var links: TimelineLinks
@@ -472,6 +499,19 @@ func displayNumber(_ number: Double, unit: String) -> String {
         text.removeLast()
     }
     return text
+}
+
+func externalPreviewURL(_ page: String) -> URL? {
+    let trimmed = page.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    if let url = URL(string: trimmed), let scheme = url.scheme, scheme == "http" || scheme == "https" {
+        return url
+    }
+    var allowed = CharacterSet.alphanumerics
+    allowed.insert(charactersIn: ":/?#[]@!$&'()*+,;=%-._~")
+    guard let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
+    guard let url = URL(string: encoded), let scheme = url.scheme, scheme == "http" || scheme == "https" else { return nil }
+    return url
 }
 
 func appendingRelative(_ relative: String, to root: URL) -> URL {

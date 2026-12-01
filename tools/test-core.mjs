@@ -637,5 +637,72 @@ if (live && fs.existsSync(path.join(research, "cheers.html"))) {
   check("live cheers offset", cheersLive.timeline.seek === "waapi" && cup && Math.abs(cup.time - 3.9 * 0.22) < 0.02, JSON.stringify(cup && { time: cup.time, seek: cheersLive.timeline.seek }));
 }
 
+console.log("number catalog");
+const numbering = JSON.parse(fs.readFileSync(path.join(root, "MotionTuner", "catalog.json"), "utf8"));
+const uniqueNumbers = new Set(numbering.entries.filter((entry) => !entry.alias_of).map((entry) => entry.number));
+check("frozen entry count", numbering.entries.length === 229, String(numbering.entries.length));
+check("unique non-alias numbers", uniqueNumbers.size === 228, String(uniqueNumbers.size));
+check("alias reuses L1-19", numbering.entries.some((entry) => entry.id === "image-sip-dark.json" && entry.alias_of === "L1-19" && entry.number === "L1-19"));
+check("editable only official web", numbering.entries.filter((entry) => entry.editable_in_tuner).length === 58);
+
+const numbered = TunerCore.applyNumberCatalog({
+  index: {
+    site: "https://a1m0nd-bao.github.io/loci-motion-preview/",
+    groups: [
+      { id: "web-v1", title: "Web v1", detail: "组件目录", items: [
+        { id: "sipplay-billing-tabs", name: "站点名称", group: "web-v1", motionVersion: "v1", category: "导航", description: "", controls: [{ attribute: "duration", label: "时长", value: 0.4, unit: "s" }], remoteDir: "web-components/", files: [{ path: "billing.js", role: "script", primary: true }] },
+        { id: "sipplay-image-sip-loading", name: "生图流光吸饮", group: "web-v1", motionVersion: "v1", category: "", description: "", controls: [], remoteDir: "web-components/", files: [{ path: "image-sip.js", role: "script" }] },
+        { id: "not-in-catalog", name: "未编号", group: "web-v1", motionVersion: "v1", category: "自定义", description: "", controls: [], remoteDir: "web-components/", files: [{ path: "extra.js", role: "script" }] },
+      ] },
+      { id: "web-v2", title: "Web v2", detail: "v2", items: [
+        { id: "sipplay-reward-ticket-pumpkin", name: "奖励票券 · 红金南瓜弹跳", group: "web-v2", motionVersion: "v2", category: "奖励", description: "", controls: [], remoteDir: "releases/v2/", files: [{ path: "reward-ticket-pumpkin/index.html", role: "html", primary: true }] },
+        { id: "sipplay-prop-spotlight", name: "选中道具聚光高亮", group: "web-v2", motionVersion: "v2", category: "", description: "", controls: [], remoteDir: "releases/v2/", files: [{ path: "prop-spotlight/index.html", role: "html" }] },
+      ] },
+      { id: "web-v3", title: "Web v3", detail: "v3", items: [
+        { id: "sipplay-auto-photos", name: "Auto Photos", group: "web-v3", motionVersion: "v3", category: "", description: "", controls: [], remoteDir: "releases/v3/", files: [{ path: "auto/index.html", role: "html" }] },
+      ] },
+      { id: "motion", title: "Motion 示例", detail: "motion", items: [
+        { id: "motion-js-spring", name: "弹簧切换", group: "motion", motionVersion: "motion", category: "弹簧", description: "", controls: [], remoteDir: "motion/", files: [] },
+      ] },
+    ],
+  },
+  catalogJSON: JSON.stringify(numbering),
+});
+const flat = numbered.groups.flatMap((group) => group.items.map((item) => Object.assign({ group: group.id }, item)));
+const findNumbered = (id, group) => flat.find((item) => item.id === id && item.group === group);
+const pumpkin = findNumbered("sipplay-reward-ticket-pumpkin", "web-v2");
+check("W2-21 number and title", pumpkin && pumpkin.catalogNumber === "W2-21" && pumpkin.catalogTitle === "奖励票券 · 红金南瓜弹跳" && pumpkin.lookupOnly === false, JSON.stringify(pumpkin && { catalogNumber: pumpkin.catalogNumber, catalogTitle: pumpkin.catalogTitle, lookupOnly: pumpkin.lookupOnly }));
+check("W2-21 keeps files", pumpkin && pumpkin.files[0].path === "reward-ticket-pumpkin/index.html");
+const billing = findNumbered("sipplay-billing-tabs", "web-v1");
+check("W1-01 stays editable", billing && billing.catalogNumber === "W1-01" && billing.lookupOnly === false && billing.controls[0].value === 0.4 && billing.files[0].path === "billing.js");
+const sipWeb = findNumbered("sipplay-image-sip-loading", "web-v1");
+const sipLottie = findNumbered("sipplay-image-sip-loading", "lottie-v1");
+check("shared id keeps web number", sipWeb && sipWeb.catalogNumber === "W1-02" && sipWeb.lookupOnly === false);
+check("shared id lottie is lookup", sipLottie && sipLottie.catalogNumber === "L1-19" && sipLottie.lookupOnly === true && sipLottie.supportLabel === "暂不支持");
+const retired = findNumbered("sipplay-prop-spotlight", "web-v2");
+check("retired stays in web v2", retired && retired.catalogNumber === "W2-35" && retired.lookupOnly === true && retired.supportLabel === "已下线" && retired.files[0].path.endsWith("index.html"));
+const harvest = findNumbered("sipplay-reward-ticket-harvest", "web-v2");
+check("missing retired row is lookup", harvest && harvest.catalogNumber === "W2-36" && harvest.lookupOnly === true && harvest.supportLabel === "已下线" && harvest.files.length === 0);
+const createdWeb = findNumbered("sipplay-plus-arrow-toggle", "web-v2");
+check("number-only web row is not a document", createdWeb && createdWeb.catalogNumber === "W2-01" && createdWeb.lookupOnly === true && createdWeb.supportLabel === "暂不支持");
+const spring = findNumbered("motion-js-spring", "motion");
+check("motion example stays openable", spring && spring.catalogNumber === "M-01" && spring.lookupOnly === false && !spring.supportLabel);
+const extra = findNumbered("not-in-catalog", "web-v1");
+check("unnumbered tuner item stays openable", extra && !extra.catalogNumber && extra.lookupOnly !== true && extra.files[0].path === "extra.js");
+const alias = findNumbered("image-sip-dark.json", "lottie-product");
+check("alias row", alias && alias.catalogNumber === "L1-19" && alias.aliasOf === "L1-19" && alias.lookupOnly === true && alias.supportLabel === "暂不支持");
+const arrow = findNumbered("arrow_left_breathing_glow.json", "lottie-product");
+check("retired lottie", arrow && arrow.catalogNumber === "L2-57" && arrow.supportLabel === "已下线");
+check("lookup groups", ["lottie-v1", "lottie-prev", "reference", "lottie-product", "video", "gif", "practice"].every((id) => numbered.groups.some((group) => group.id === id)));
+check("group order keeps windows", numbered.groups.map((group) => group.id).join(",").startsWith("web-v1,web-v2,web-v3,lottie-v1"));
+check("motion group remains", numbered.groups.some((group) => group.id === "motion" && group.title === "Motion 示例"));
+check("web titles kept", numbered.groups[0].title === "Web v1" && numbered.groups[0].detail === "组件目录");
+const video = numbered.groups.find((group) => group.id === "video");
+check("video is lookup only", video && video.items.length === 15 && video.items.every((item) => item.lookupOnly === true && item.supportLabel === "暂不支持"));
+check("every catalog entry is listed", flat.filter((item) => item.catalogNumber).length === 229, String(flat.filter((item) => item.catalogNumber).length));
+const webV2 = numbered.groups.find((group) => group.id === "web-v2").items;
+check("numbers sort inside the window", webV2.findIndex((item) => item.catalogNumber === "W2-21") < webV2.findIndex((item) => item.catalogNumber === "W2-35") && webV2.findIndex((item) => item.catalogNumber === "W2-35") < webV2.findIndex((item) => item.catalogNumber === "W2-36"));
+check("search fields", pumpkin.id.includes("pumpkin") && pumpkin.catalogNumber === "W2-21" && pumpkin.catalogTitle.includes("南瓜"));
+
 console.log(failed ? "\n" + failed + " failed" : "\nall passed");
 process.exit(failed ? 1 : 0);

@@ -32,6 +32,8 @@ final class AppModel: ObservableObject {
 
     let engine: TunerEngine?
     private let site = URL(string: "https://a1m0nd-bao.github.io/loci-motion-preview/")!
+    // Live numbering file. motion-index.json is the stable URL; catalog-index.json is accepted if that is the name that lands.
+    private static let numberCatalogCandidates = ["motion-index.json", "catalog-index.json"]
     private let workFolderDefaultsKey = "workFolderPath"
     private var previewGeneration = 0
     private var openGeneration = 0
@@ -43,6 +45,8 @@ final class AppModel: ObservableObject {
     private var keyMonitor: Any?
     private var paramBaselines: [String: ParamValue] = [:]
     private var layerBaselines: [String: LayerBaseline] = [:]
+    private var lastLookupID: String?
+    private var lastLookupAt = Date.distantPast
     private let timelineHeightKey = "timelineHeight"
     private let libraryOverrideKey = "libraryOverride"
     private let inspectorOverrideKey = "inspectorOverride"
@@ -105,14 +109,29 @@ final class AppModel: ObservableObject {
         beginBusy()
         defer { endBusy() }
         do {
-            let sources = try await Self.downloadCatalogs(from: site)
-            let index = try engine.parseCatalogs(sources)
+            async let sourcesTask = Self.downloadCatalogs(from: site)
+            async let numberingTask = Self.loadNumberCatalog(from: site)
+            let sources = try await sourcesTask
+            let numbering = await numberingTask
+            let parsed = try engine.parseCatalogs(sources)
+            let index: CatalogIndex
+            let numberingNote: String
+            do {
+                index = try engine.applyNumberCatalog(parsed, catalogJSON: numbering.json)
+                numberingNote = numbering.sourceLabel
+            } catch {
+                index = parsed
+                numberingNote = "编号没有叠加上去（\(error.localizedDescription)）"
+            }
             groups = index.groups
             let counts = index.groups.map { "\($0.title) \($0.items.count)" }.joined(separator: " · ")
-            catalogDetail = "已读取线上目录。\(counts)。根目录 manifest.json 不在这里，那是 Lottie / 视频 / GIF。"
+            let numbered = index.groups.flatMap(\.items).filter { ($0.catalogNumber ?? "").isEmpty == false }.count
+            catalogDetail = "已读取线上目录。\(counts)。编号 \(numbered) 条，来自\(numberingNote)。"
             status = catalogDetail
             if let item = selectedItem {
-                if document?.catalogListID == item.listID, document?.dirty == true {
+                if item.isLookupOnly {
+                    status = "目录已更新。\(item.listTitle) \(item.supportLabel ?? "暂不支持")，没有拉取源文件。"
+                } else if document?.catalogListID == item.listID, document?.dirty == true {
                     status = "目录已更新。当前条目还有未存储的修改，没有重新下载。"
                 } else {
                     pendingSelectionID = nil
@@ -144,6 +163,17 @@ final class AppModel: ObservableObject {
 
     func openFromSelection(_ listID: String) {
         guard let item = groups.flatMap(\.items).first(where: { $0.listID == listID }) else { return }
+        if item.isLookupOnly {
+            if selectedListID != listID {
+                selectedListID = listID
+            }
+            if lastLookupID == item.listID, Date().timeIntervalSince(lastLookupAt) < 0.6 {
+                return
+            }
+            let label = (item.supportLabel?.isEmpty == false) ? item.supportLabel! : "暂不支持"
+            status = "\(item.listTitle) \(label)。调参器不解析这条。"
+            return
+        }
         if selectedListID != listID {
             selectedListID = listID
         }
@@ -172,14 +202,46 @@ final class AppModel: ObservableObject {
             errorMessage = "先在左侧选一条 Web 或 Motion 条目。"
             return
         }
+        if item.isLookupOnly {
+            revealLookup(item, force: true)
+            return
+        }
         Task { await self.pull(item) }
     }
 
+    func revealSelectedLookup() {
+        guard let item = selectedItem, item.isLookupOnly else { return }
+        revealLookup(item, force: true)
+    }
+
     func pull(_ item: CatalogItem) async {
+        if item.isLookupOnly {
+            revealLookup(item, force: true)
+            return
+        }
         pendingSelectionID = nil
         selectionTicket += 1
         selectedListID = item.listID
         await openCatalogItem(item, forceDownload: true)
+    }
+
+    func revealLookup(_ item: CatalogItem, force: Bool = false) {
+        if selectedListID != item.listID {
+            selectedListID = item.listID
+        }
+        let now = Date()
+        if !force, lastLookupID == item.listID, now.timeIntervalSince(lastLookupAt) < 0.6 {
+            return
+        }
+        lastLookupID = item.listID
+        lastLookupAt = now
+        let label = (item.supportLabel?.isEmpty == false) ? item.supportLabel! : "暂不支持"
+        guard item.hasPreviewPage, let page = item.previewPage, let url = externalPreviewURL(page) else {
+            status = "\(item.listTitle) \(label)。没有可打开的预览。"
+            return
+        }
+        NSWorkspace.shared.open(url)
+        status = "\(item.listTitle) \(label)。已在浏览器打开预览。"
     }
 
     func chooseWorkFolder() {
@@ -772,6 +834,9 @@ final class AppModel: ObservableObject {
     }
 
     private func openCatalogItem(_ item: CatalogItem, forceDownload: Bool) async {
+        if item.isLookupOnly {
+            return
+        }
         guard let engine else { return }
         if !forceDownload {
             if openingListID == item.listID { return }
@@ -1266,6 +1331,48 @@ final class AppModel: ObservableObject {
         }
         guard let address = components.url else { throw TunerError.message("无法拼接 \(relative)") }
         return address
+    }
+
+    private struct NumberCatalogLoad {
+        var json: String
+        var sourceLabel: String
+    }
+
+    private static func loadNumberCatalog(from site: URL) async -> NumberCatalogLoad {
+        for name in numberCatalogCandidates {
+            let url = site.appendingPathComponent(name)
+            if let text = try? await fetchText(url, cacheBust: true), looksLikeNumberCatalog(text) {
+                return NumberCatalogLoad(json: text, sourceLabel: "线上 \(name)")
+            }
+        }
+        if let bundled = bundledNumberCatalog() {
+            return NumberCatalogLoad(json: bundled, sourceLabel: "内置 catalog.json（线上 motion-index.json 还没有）")
+        }
+        return NumberCatalogLoad(json: "{\"entries\":[]}", sourceLabel: "缺失")
+    }
+
+    private static func looksLikeNumberCatalog(_ text: String) -> Bool {
+        guard let data = text.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let entries = object["entries"] as? [[String: Any]],
+              !entries.isEmpty else { return false }
+        return entries.contains { entry in
+            let number = entry["number"] as? String
+            let id = entry["id"] as? String
+            return number?.isEmpty == false && id?.isEmpty == false
+        }
+    }
+
+    private static func bundledNumberCatalog() -> String? {
+        let candidates = [
+            Bundle.main.url(forResource: "catalog", withExtension: "json"),
+            URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("catalog.json"),
+        ]
+        for url in candidates.compactMap({ $0 }) {
+            guard let text = try? String(contentsOf: url, encoding: .utf8), looksLikeNumberCatalog(text) else { continue }
+            return text
+        }
+        return nil
     }
 
     private static func downloadCatalogs(from site: URL) async throws -> CatalogSources {

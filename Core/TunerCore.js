@@ -2963,6 +2963,163 @@ window.__tunerSeek = (seconds) => {
 `;
   }
 
+  const NUMBER_WINDOWS = {
+    "Web 组件 v1": "web-v1",
+    "Web v2": "web-v2",
+    "Web v3": "web-v3",
+    "Lottie 动效 v1（当前产品转换稿）": "lottie-v1",
+    "Lottie 上一款产品（7 月前）": "lottie-prev",
+    "参考库": "reference",
+    "产品 Lottie（7 月后）": "lottie-product",
+    "视频动效": "video",
+    "GIF": "gif",
+    "实践型动效": "practice",
+    "Motion 原生示例": "motion",
+  };
+
+  const NUMBER_GROUP_SPECS = [
+    { id: "web-v1", title: "Web v1", detail: "Web 组件 v1" },
+    { id: "web-v2", title: "Web v2", detail: "Web v2" },
+    { id: "web-v3", title: "Web v3", detail: "Web v3" },
+    { id: "lottie-v1", title: "Lottie v1", detail: "当前产品转换稿 · 暂不支持编辑" },
+    { id: "lottie-prev", title: "Lottie 上一款产品", detail: "7 月前 · 暂不支持编辑" },
+    { id: "reference", title: "参考库", detail: "参考 Lottie · 暂不支持编辑" },
+    { id: "lottie-product", title: "产品 Lottie", detail: "7 月后 · 暂不支持编辑" },
+    { id: "video", title: "视频", detail: "暂不支持编辑" },
+    { id: "gif", title: "GIF", detail: "暂不支持编辑" },
+    { id: "practice", title: "实践", detail: "暂不支持编辑" },
+    { id: "motion", title: "Motion 示例", detail: "Motion 原生示例" },
+  ];
+
+  function numberGroupId(entry) {
+    const windowName = String((entry && entry.window) || "");
+    if (NUMBER_WINDOWS[windowName]) return NUMBER_WINDOWS[windowName];
+    const slug = windowName.trim().toLowerCase().replace(/\s+/g, "-").replace(/[^a-z0-9\-\u4e00-\u9fff]/g, "") || "other";
+    return "extra-" + slug;
+  }
+
+  function numberCanOpen(entry, groupId) {
+    if (!entry || entry.alias_of) return false;
+    if (entry.status === "已下线") return false;
+    if (groupId === "motion") return true;
+    return entry.editable_in_tuner === true
+      && entry.status === "正式"
+      && (groupId === "web-v1" || groupId === "web-v2" || groupId === "web-v3");
+  }
+
+  function decorateNumber(item, entry, order, created) {
+    const lookup = created || !numberCanOpen(entry, item.group);
+    const next = Object.assign({}, item, { catalogOrder: order });
+    if (entry.number) next.catalogNumber = String(entry.number);
+    if (entry.title) next.catalogTitle = String(entry.title);
+    if (entry.status) next.numberStatus = String(entry.status);
+    if (entry.alias_of) next.aliasOf = String(entry.alias_of);
+    if (entry.preview_url) next.previewPage = String(entry.preview_url);
+    next.lookupOnly = lookup;
+    if (entry.status === "已下线") next.supportLabel = "已下线";
+    else if (lookup) next.supportLabel = "暂不支持";
+    return next;
+  }
+
+  function blankNumberItem(entry, groupId) {
+    let motionVersion = "";
+    if (groupId === "web-v1") motionVersion = "v1";
+    else if (groupId === "web-v2") motionVersion = "v2";
+    else if (groupId === "web-v3") motionVersion = "v3";
+    else if (groupId === "motion") motionVersion = "motion";
+    return {
+      id: String(entry.id),
+      name: String(entry.title || entry.id || ""),
+      group: groupId,
+      motionVersion,
+      category: "",
+      description: String(entry.notes || ""),
+      controls: [],
+      remoteDir: "",
+      files: [],
+    };
+  }
+
+  function sortNumberedItems(items) {
+    return items
+      .map((item, index) => ({ item, index }))
+      .sort((a, b) => {
+        const left = Number.isFinite(a.item.catalogOrder) ? a.item.catalogOrder : 1000000 + a.index;
+        const right = Number.isFinite(b.item.catalogOrder) ? b.item.catalogOrder : 1000000 + b.index;
+        return left - right;
+      })
+      .map((row) => {
+        const copy = Object.assign({}, row.item);
+        delete copy.catalogOrder;
+        return copy;
+      });
+  }
+
+  function applyNumberCatalog(payload) {
+    const index = payload.index || { site: SITE, groups: [] };
+    const catalog = JSON.parse(payload.catalogJSON || "{}");
+    const entries = Array.isArray(catalog.entries) ? catalog.entries : [];
+    const pending = new Map();
+    entries.forEach((entry, order) => {
+      if (!entry || !entry.id) return;
+      const groupId = numberGroupId(entry);
+      const key = groupId + "\n" + String(entry.id);
+      if (!pending.has(key)) pending.set(key, { entry, order, groupId });
+    });
+    const groups = (index.groups || []).map((group) => ({
+      id: group.id,
+      title: group.title,
+      detail: group.detail,
+      items: (group.items || []).map((item) => {
+        const key = group.id + "\n" + String(item.id);
+        const row = pending.get(key);
+        if (!row) return item;
+        pending.delete(key);
+        return decorateNumber(item, row.entry, row.order, false);
+      }),
+    }));
+    const byId = new Map(groups.map((group) => [group.id, group]));
+    pending.forEach((row) => {
+      const created = decorateNumber(blankNumberItem(row.entry, row.groupId), row.entry, row.order, true);
+      let group = byId.get(row.groupId);
+      if (!group) {
+        const spec = NUMBER_GROUP_SPECS.find((item) => item.id === row.groupId);
+        const windowName = String(row.entry.window || row.groupId);
+        group = {
+          id: row.groupId,
+          title: spec ? spec.title : windowName,
+          detail: spec ? spec.detail : "暂不支持编辑",
+          items: [],
+        };
+        byId.set(row.groupId, group);
+      }
+      group.items.push(created);
+    });
+    const ordered = [];
+    const seen = new Set();
+    NUMBER_GROUP_SPECS.forEach((spec) => {
+      const group = byId.get(spec.id);
+      if (!group) return;
+      ordered.push({
+        id: group.id,
+        title: group.title,
+        detail: group.detail,
+        items: sortNumberedItems(group.items),
+      });
+      seen.add(spec.id);
+    });
+    byId.forEach((group, id) => {
+      if (seen.has(id)) return;
+      ordered.push({
+        id: group.id,
+        title: group.title,
+        detail: group.detail,
+        items: sortNumberedItems(group.items),
+      });
+    });
+    return { site: index.site || SITE, groups: ordered };
+  }
+
   function callJSON(name, json) {
     const payload = JSON.parse(json);
     const value = api[name](payload);
@@ -2973,6 +3130,7 @@ window.__tunerSeek = (seconds) => {
     site: SITE,
     unitLabel,
     parseCatalogs,
+    applyNumberCatalog,
     parseWebCatalog,
     parseMotionCatalog,
     collectReferences,
@@ -2988,6 +3146,7 @@ window.__tunerSeek = (seconds) => {
     engineLabel,
   };
   api.parseCatalogsJSON = (json) => callJSON("parseCatalogs", json);
+  api.applyNumberCatalogJSON = (json) => callJSON("applyNumberCatalog", json);
   api.analyzeItemJSON = (json) => callJSON("analyzeItem", json);
   api.rebuildTimelineJSON = (json) => callJSON("rebuildTimeline", json);
   api.applyEditsJSON = (json) => callJSON("applyEdits", json);
