@@ -198,7 +198,7 @@ struct InspectorView: View {
             ForEach(blocks) { block in
                 InspectorGroup(title: block.title, expanded: expandedBinding("section:" + block.id, defaultOpen: block.params.count <= 8)) {
                     VStack(alignment: .leading, spacing: 8) {
-                        ForEach(block.params) { param in
+                        ForEach(block.params.filter { loopAttributeParam(analysis)?.id != $0.id }) { param in
                             paramRow(param, compact: isTransform(param), editable: editable, caption: rowCaption(param, analysis: analysis, includeSection: !isTransform(param)))
                         }
                     }
@@ -227,31 +227,81 @@ struct InspectorView: View {
     }
 
     private func durationBlock(_ document: OpenDocument) -> some View {
-        let duration = document.analysis.timeline.duration
+        let analysis = document.analysis
+        let write = totalDurationWrite(analysis)
+        let canEdit = write.editable && !analysis.readOnly
+        let param = analysis.params.first { $0.id == write.paramID }
         return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Text("总时长")
-                    .font(.system(size: 12))
-                Spacer(minLength: 8)
-                Text(displayNumber(duration, unit: "s"))
-                    .font(.system(size: 12, design: .monospaced))
-                    .foregroundStyle(EditorChrome.text)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(EditorChrome.canvas, in: RoundedRectangle(cornerRadius: 6))
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(EditorChrome.line, lineWidth: 1))
-                Text("秒")
-                    .font(.caption)
+            if canEdit, let param {
+                NumberRow(
+                    title: "总时长",
+                    value: Binding(
+                        get: { paramSeconds(param) ?? analysis.timeline.duration },
+                        set: { seconds in
+                            let stored = param.unit == "ms" ? seconds * 1000 : seconds
+                            model.setNumber(id: param.id, stored)
+                        }
+                    ),
+                    range: nil,
+                    step: param.unit == "ms" ? 0.001 : (param.step ?? 0.01),
+                    unit: "s",
+                    unitTitle: "秒",
+                    modified: model.paramIsModified(param),
+                    keyframed: false,
+                    editable: true,
+                    caption: totalDurationReason(write, analysis: analysis),
+                    onReset: { model.resetParam(id: param.id) }
+                )
+            } else {
+                HStack(spacing: 6) {
+                    Text("总时长")
+                        .font(.system(size: 12))
+                    Spacer(minLength: 8)
+                    Text(displayNumber(analysis.timeline.duration, unit: "s"))
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(EditorChrome.text)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(EditorChrome.canvas, in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(EditorChrome.line, lineWidth: 1))
+                    Text("秒")
+                        .font(.caption)
+                        .foregroundStyle(EditorChrome.muted)
+                }
+                Text(totalDurationReason(write, analysis: analysis))
+                    .font(.caption2)
                     .foregroundStyle(EditorChrome.muted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Text("只读")
-                .font(.caption2)
-                .foregroundStyle(EditorChrome.muted)
-            Text(totalDurationNote(document))
-                .font(.caption2)
-                .foregroundStyle(EditorChrome.muted)
-                .fixedSize(horizontal: false, vertical: true)
-            derivedBlock(document.analysis, section: nil)
+            if !totalDurationNote(document).isEmpty {
+                Text(totalDurationNote(document))
+                    .font(.caption2)
+                    .foregroundStyle(EditorChrome.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            derivedBlock(analysis, section: nil)
+            booleanLoopRow(analysis, editable: !analysis.readOnly)
+        }
+    }
+
+    @ViewBuilder
+    private func booleanLoopRow(_ analysis: Analysis, editable: Bool) -> some View {
+        if let param = loopAttributeParam(analysis) {
+            let on = (param.value.number ?? 0) >= 0.5
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(param.key == "repeat" ? "重复" : "循环")
+                        .font(.system(size: 12))
+                    Spacer()
+                    LoopControl(on: on, editable: editable) { next in
+                        model.setNumber(id: param.id, next ? 1 : 0)
+                    }
+                }
+                Text("写回属性 \(param.key) 的 0 或 1。每条动画样式里的 infinite 仍单独显示，不跟着改。")
+                    .font(.caption2)
+                    .foregroundStyle(EditorChrome.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
@@ -808,17 +858,40 @@ struct InspectorView: View {
     private func loopRow(_ name: String, analysis: Analysis) -> some View {
         let track = analysis.timeline.tracks.first { $0.label == name }
         let on = track?.loop ?? analysis.timelineLinks.loops.contains(name)
-        return HStack(spacing: 6) {
-            Text("循环")
-                .font(.system(size: 12))
-            Spacer()
-            Text("只读")
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Text("循环")
+                    .font(.system(size: 12))
+                Spacer()
+                Text("只读")
+                    .font(.caption2)
+                    .foregroundStyle(EditorChrome.muted)
+                LoopControl(on: on)
+            }
+            Text(loopReason(analysis, on: on))
                 .font(.caption2)
                 .foregroundStyle(EditorChrome.muted)
-            LoopControl(on: on)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 2)
+    }
+
+    private func loopReason(_ analysis: Analysis, on: Bool) -> String {
+        let count = analysis.params.contains { param in
+            (param.key == "loop" || param.key == "repeat")
+                && param.role == "attribute"
+                && param.confirmed
+                && !param.bindings.isEmpty
+                && (param.value.number ?? 0) > 1
+        }
+        if count {
+            return "只读。这一条的开/关来自样式里的 infinite，没有按动画分开的属性。大于 1 的 repeat 在数值里改。"
+        }
+        if on {
+            return "只读。这一条的循环来自样式里的 infinite，源码没有按动画分开的 loop 或 repeat 属性可写回。"
+        }
+        return "只读。没有可写回的 loop 或 repeat 属性。样式里的 infinite 才会显示为开。"
     }
 
     private func subhead(_ title: String) -> some View {
@@ -886,7 +959,7 @@ struct InspectorView: View {
     }
 
     private func totalDurationNote(_ document: OpenDocument) -> String {
-        var parts = ["只读。由各轨道结束时间取最长，没有单独的总时长字段可写回。"]
+        var parts: [String] = []
         if let catalog = document.catalogDuration {
             parts.append("目录时长 \(displayNumber(catalog, unit: "s")) 秒。")
             var names: [String] = []
@@ -1161,26 +1234,35 @@ struct StateSwitch: View {
 
 private struct LoopControl: View {
     var on: Bool
+    var editable: Bool = false
+    var onChange: ((Bool) -> Void)? = nil
 
     var body: some View {
         HStack(spacing: 0) {
-            pill("开", active: on)
-            pill("关", active: !on)
+            pill("开", active: on, selects: true)
+            pill("关", active: !on, selects: false)
         }
         .background(EditorChrome.canvas, in: RoundedRectangle(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6).stroke(EditorChrome.line, lineWidth: 1))
-        .help("循环来自样式里的 infinite，只显示当前分析结果，不写回。")
-        .accessibilityElement(children: .combine)
+        .help(editable ? "写回 loop 或 repeat 属性的 0 或 1" : "样式里的 infinite 只显示，不写回")
+        .accessibilityElement(children: editable ? .contain : .combine)
         .accessibilityLabel(on ? "循环 开" : "循环 关")
     }
 
-    private func pill(_ title: String, active: Bool) -> some View {
-        Text(title)
+    private func pill(_ title: String, active: Bool, selects: Bool) -> some View {
+        let label = Text(title)
             .font(.caption.weight(.medium))
             .foregroundStyle(active ? Color.black.opacity(0.85) : EditorChrome.muted)
             .frame(width: 36)
             .padding(.vertical, 4)
             .background(active ? Color.accentColor : Color.clear, in: RoundedRectangle(cornerRadius: 5))
+        return Button {
+            if editable, !active { onChange?(selects) }
+        } label: {
+            label
+        }
+        .buttonStyle(.plain)
+        .disabled(!editable)
     }
 }
 

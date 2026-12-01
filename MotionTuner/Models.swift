@@ -570,6 +570,73 @@ func springFamily(of param: MotionParam, among params: [MotionParam]) -> String?
     return nil
 }
 
+struct TotalDurationWrite: Equatable {
+    var editable: Bool
+    var paramID: String
+    var code: String
+}
+
+func totalDurationWrite(_ analysis: Analysis) -> TotalDurationWrite {
+    var ids: [String] = []
+    func add(_ key: String, _ role: String) {
+        let id = key + "\u{1f}" + role
+        if !key.isEmpty, !role.isEmpty, !ids.contains(id) { ids.append(id) }
+    }
+    for item in analysis.timelineLinks.derived where item.kind == "duration" {
+        add(item.mainKey, item.mainRole)
+    }
+    let useVars = Set(analysis.timelineLinks.uses.values)
+    for key in useVars {
+        if analysis.params.contains(where: { $0.key == key && $0.role == "css-var" && $0.confirmed }) {
+            add(key, "css-var")
+        }
+    }
+    if ids.isEmpty { return TotalDurationWrite(editable: false, paramID: "", code: "none") }
+    if ids.count > 1 { return TotalDurationWrite(editable: false, paramID: "", code: "many") }
+    let paramID = ids[0]
+    guard let param = analysis.params.first(where: { $0.id == paramID && $0.confirmed && $0.role != "literal-candidate" }) else {
+        return TotalDurationWrite(editable: false, paramID: paramID, code: "unbound")
+    }
+    if param.bindings.isEmpty { return TotalDurationWrite(editable: false, paramID: param.id, code: "unbound") }
+    guard let seconds = paramSeconds(param) else {
+        return TotalDurationWrite(editable: false, paramID: param.id, code: "unit")
+    }
+    if abs(seconds - analysis.timeline.duration) > 0.001 {
+        return TotalDurationWrite(editable: false, paramID: param.id, code: "mismatch")
+    }
+    return TotalDurationWrite(editable: true, paramID: param.id, code: "ok")
+}
+
+func totalDurationReason(_ write: TotalDurationWrite, analysis: Analysis) -> String {
+    switch write.code {
+    case "ok":
+        return "写回主时长。跟随它的时长按原来的比例一起变。"
+    case "many":
+        return "只读。跟随关系来自多条主时长，总时长不能写回其中一条。"
+    case "unbound":
+        return "只读。主时长没有可写回的位置。"
+    case "unit":
+        return "只读。主时长的单位不能换成秒，总时长不能写回。"
+    case "mismatch":
+        let main = analysis.params.first { $0.id == write.paramID }
+        let mainText = main.flatMap(paramSeconds).map { displayNumber($0, unit: "s") } ?? "—"
+        let totalText = displayNumber(analysis.timeline.duration, unit: "s")
+        return "只读。总时长是最长轨道 \(totalText) 秒，主时长是 \(mainText) 秒。两者不是同一个数。"
+    default:
+        return "只读。由各轨道结束时间取最长。没有一条主时长在带动其它时长，所以这里不能写回。"
+    }
+}
+
+func loopAttributeParam(_ analysis: Analysis) -> MotionParam? {
+    analysis.params.first { param in
+        (param.key == "loop" || param.key == "repeat")
+            && param.role == "attribute"
+            && param.confirmed
+            && !param.bindings.isEmpty
+            && (param.value.number == 0 || param.value.number == 1)
+    }
+}
+
 func derivedSeconds(_ item: DerivedDuration, analysis: Analysis) -> Double? {
     guard let main = analysis.params.first(where: { $0.key == item.mainKey && $0.role == item.mainRole }),
           let seconds = paramSeconds(main) else { return nil }

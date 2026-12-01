@@ -4,7 +4,7 @@
    times 数组和关键帧百分比按原顺序写回。图层位置和图片地址按源码原来的写法写回。 */
 (function (root) {
   const SITE = "https://a1m0nd-bao.github.io/loci-motion-preview/";
-  const ATTRS = ["flow-duration", "click-duration", "duration", "bounce", "strength", "interval", "speed"];
+  const ATTRS = ["flow-duration", "click-duration", "duration", "bounce", "strength", "interval", "speed", "loop", "repeat"];
   const NUM = "-?(?:\\d+\\.\\d+|\\.\\d+|\\d+)";
   const NUM_RE = new RegExp("^" + NUM + "$");
 
@@ -67,6 +67,7 @@
     if (label && /秒/.test(label)) return "s";
     if (name === "bounce" || name === "strength" || name === "speed") return "unitless";
     if (name === "duration" || name === "flow-duration" || name === "click-duration" || name === "interval") return "s";
+    if (name === "loop" || name === "repeat") return "unitless";
     return "unitless";
   }
 
@@ -2389,21 +2390,26 @@
         note: item.note,
       });
     }
+    const bridges = new Set();
+    for (const file of files) {
+      const text = file.text || "";
+      for (const variable of bridgedDurationVars(text, durationAliasSet(text))) bridges.add(variable);
+    }
+    for (const file of files) {
+      for (const pair of animationVarPairs(file.text || "")) {
+        if (!bridges.has(pair.variable)) continue;
+        push({
+          section: pair.name,
+          kind: "duration",
+          factor: 1,
+          label: pair.name + " 时长",
+          note: "跟随主时长 × 1。样式是 var(" + pair.variable + ")，改主时长后这一条的秒数一起变。",
+        });
+      }
+    }
     for (const file of files) {
       const text = file.text || "";
       const aliases = durationAliasSet(text);
-      for (const variable of bridgedDurationVars(text, aliases)) {
-        for (const pair of animationVarPairs(text)) {
-          if (pair.variable !== variable) continue;
-          push({
-            section: pair.name,
-            kind: "duration",
-            factor: 1,
-            label: pair.name + " 时长",
-            note: "跟随主时长 × 1。样式是 var(" + variable + ")，改主时长后这一条的秒数一起变。",
-          });
-        }
-      }
       if (![...aliases].some((name) => identHas(text, name))) continue;
       const re = /\b(duration|delay)\s*:\s*([^,\n}]{1,160})/g;
       let match;
@@ -2491,6 +2497,35 @@
       }
     }
     return { uses, loops, shared, derived: [] };
+  }
+
+  function totalDurationWrite(payload) {
+    const analysis = payload.analysis || payload;
+    const params = analysis.params || [];
+    const links = analysis.timelineLinks || {};
+    const total = Number(analysis.timeline && analysis.timeline.duration) || 0;
+    const ids = [];
+    function add(key, role) {
+      if (!key || !role) return;
+      const id = key + "\u001f" + role;
+      if (!ids.includes(id)) ids.push(id);
+    }
+    for (const item of links.derived || []) {
+      if (item.kind === "duration") add(item.mainKey, item.mainRole);
+    }
+    const useVars = [...new Set(Object.values(links.uses || {}))];
+    for (const key of useVars) {
+      if (params.some((param) => param.key === key && param.role === "css-var" && param.confirmed)) add(key, "css-var");
+    }
+    if (!ids.length) return { editable: false, code: "none", key: "", role: "" };
+    if (ids.length > 1) return { editable: false, code: "many", key: "", role: "" };
+    const parts = ids[0].split("\u001f");
+    const param = params.find((item) => item.key === parts[0] && item.role === parts[1] && item.confirmed && item.role !== "literal-candidate");
+    if (!param || !param.bindings || !param.bindings.length) return { editable: false, code: "unbound", key: parts[0], role: parts[1] };
+    const seconds = secondsOf(param);
+    if (seconds == null) return { editable: false, code: "unit", key: param.key, role: param.role };
+    if (Math.abs(seconds - total) > 0.001) return { editable: false, code: "mismatch", key: param.key, role: param.role };
+    return { editable: true, code: "ok", key: param.key, role: param.role };
   }
 
   function retargetKeyframe(payload) {
@@ -3406,6 +3441,7 @@ window.__tunerSeek = (seconds) => {
     analyzeItem,
     rebuildTimeline: (payload) => buildTimeline(payload.params || [], payload.links || {}, { mode: payload.seek || "none", note: payload.seekNote || "" }),
     retargetKeyframe,
+    totalDurationWrite,
     applyEdits,
     paramsDocument,
     buildMotionDocument,
@@ -3420,6 +3456,7 @@ window.__tunerSeek = (seconds) => {
   api.analyzeItemJSON = (json) => callJSON("analyzeItem", json);
   api.rebuildTimelineJSON = (json) => callJSON("rebuildTimeline", json);
   api.retargetKeyframeJSON = (json) => callJSON("retargetKeyframe", json);
+  api.totalDurationWriteJSON = (json) => callJSON("totalDurationWrite", json);
   api.applyEditsJSON = (json) => callJSON("applyEdits", json);
   api.paramsDocumentJSON = (json) => callJSON("paramsDocument", json);
   api.buildMotionDocumentJSON = (json) => callJSON("buildMotionDocument", json);

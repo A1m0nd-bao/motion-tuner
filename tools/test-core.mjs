@@ -656,6 +656,8 @@ check("expression is not rewritten", TunerCore.applyEdits({ analysis: linked, fi
 const shapeTrack = linked.timeline.tracks.find((item) => item.label === "shape");
 const inkTrack = linked.timeline.tracks.find((item) => item.label === "inkOpacity");
 check("linked tracks use the main seconds", shapeTrack && Math.abs(shapeTrack.end - 0.36) < 0.001 && inkTrack && Math.abs(inkTrack.end - 0.36 * 0.7) < 0.001, JSON.stringify({ shape: shapeTrack && shapeTrack.end, ink: inkTrack && inkTrack.end }));
+const linkedTotal = TunerCore.totalDurationWrite({ analysis: linked });
+check("total duration writes the linked main", linkedTotal.editable && linkedTotal.code === "ok" && linkedTotal.key === "duration" && linkedTotal.role === "attribute", JSON.stringify(linkedTotal));
 if (linkedMain) linkedMain.value = 0.5;
 const linkedRebuilt = TunerCore.rebuildTimeline({ params: linked.params, links: linked.timelineLinks, seek: "none", seekNote: "" });
 const shapeMoved = linkedRebuilt.tracks.find((item) => item.label === "shape");
@@ -702,6 +704,46 @@ const gemLayer = classed.layers.find((item) => item.selector.includes("#gem"));
 const houseScale = classed.params.find((item) => item.group === "transform" && item.label.includes("缩放"));
 check("id keeps its class in the selector", gemLayer && gemLayer.selector === "#gem.card" && gemLayer.y === 8, JSON.stringify(gemLayer && { selector: gemLayer.selector, y: gemLayer.y }));
 check("script target is cited for the layer", houseScale && houseScale.source.includes("#house") && houseScale.source.includes(".house"), houseScale && houseScale.source);
+
+const bridgedTotal = TunerCore.totalDurationWrite({ analysis: bridged });
+check("total duration writes the bridged main", bridgedTotal.editable && bridgedTotal.key === "duration", JSON.stringify(bridgedTotal));
+const independentTotal = TunerCore.totalDurationWrite({ analysis: starOnly });
+check("total duration stays read-only without a main", independentTotal.editable === false && independentTotal.code === "none", JSON.stringify(independentTotal));
+const longer = TunerCore.analyzeItem({
+  id: "longer",
+  name: "更长",
+  files: [
+    { name: "mix.js", role: "script", text: "class M extends HTMLElement { static observedAttributes=['duration']; sync(){ this.style.setProperty('--duration', \"${Number(this.getAttribute('duration')) || 0.48}s\"); } } customElements.define('m', M);" },
+    { name: "mix.css", role: "style", text: ".star{animation:star-anim 2.35s infinite}.gift{animation:gift-pop var(--duration) both}@keyframes star-anim{to{opacity:0}}@keyframes gift-pop{to{opacity:1}}" },
+  ],
+});
+const longerTotal = TunerCore.totalDurationWrite({ analysis: longer });
+check("cross-file var still follows the attribute", longer.timelineLinks.derived.some((item) => item.section === "gift-pop" && item.factor === 1));
+check("total duration stays read-only when a longer track exists", longerTotal.editable === false && longerTotal.code === "mismatch", JSON.stringify({ total: longer.timeline.duration, code: longerTotal.code }));
+const guide = TunerCore.analyzeItem({
+  id: "guide",
+  name: "引导",
+  files: [{ name: "auto.html", role: "html", text: "<style>:root{--guide-duration:5.6s}.thumb{animation:thumb-on var(--guide-duration) both}@keyframes thumb-on{to{opacity:1}}</style><div class='thumb'></div>" }],
+});
+const guideTotal = TunerCore.totalDurationWrite({ analysis: guide });
+check("total duration writes the css variable that drives the timeline", guideTotal.editable && guideTotal.key === "--guide-duration" && guideTotal.role === "css-var", JSON.stringify(guideTotal));
+const infiniteOnly = TunerCore.analyzeItem({
+  id: "spin",
+  name: "旋转",
+  files: [{ name: "spin.html", role: "html", text: "<style>.box{animation:spin 2s infinite}@keyframes spin{to{transform:rotate(1turn)}}</style><div class='box'></div>" }],
+});
+check("infinite is not a loop attribute", !infiniteOnly.params.some((item) => item.key === "loop" || item.key === "repeat") && infiniteOnly.timeline.tracks.some((item) => item.loop));
+const repeatSource = "<m-el repeat=\"2\"></m-el><script>class M extends HTMLElement { static observedAttributes=['repeat']; get repeat(){ return Number(this.getAttribute('repeat')) || 2 } } customElements.define('m-el', M);</script>";
+const repeatItem = TunerCore.analyzeItem({ id: "repeat", name: "重复", files: [{ name: "repeat.html", role: "html", text: repeatSource }] });
+const repeatParam = repeatItem.params.find((item) => item.key === "repeat" && item.role === "attribute");
+check("repeat attribute is a writable number", repeatParam && repeatParam.value === 2 && repeatParam.bindings.length > 0, JSON.stringify(repeatParam && { value: repeatParam.value, bindings: repeatParam.bindings.length }));
+if (repeatParam) repeatParam.value = 4;
+const repeatWritten = TunerCore.applyEdits({ analysis: repeatItem, files: [{ name: "repeat.html", role: "html", text: repeatSource }] });
+check("repeat attribute writes back", repeatWritten.files[0].text.includes("repeat=\"4\"") && !repeatWritten.files[0].text.includes("repeat=\"2\""));
+const loopSource = "<m-el loop=\"0\"></m-el><script>class M extends HTMLElement { static observedAttributes=['loop']; get loop(){ return this.getAttribute('loop') === '1' ? 1 : 0 } }</script>";
+const loopItem = TunerCore.analyzeItem({ id: "loop-attr", name: "循环属性", files: [{ name: "loop.html", role: "html", text: loopSource }] });
+const loopParam = loopItem.params.find((item) => item.key === "loop" && item.role === "attribute");
+check("boolean loop attribute is writable", loopParam && loopParam.value === 0, JSON.stringify(loopParam && { value: loopParam.value }));
 
 console.log("number catalog");
 const numbering = JSON.parse(fs.readFileSync(path.join(root, "MotionTuner", "catalog.json"), "utf8"));
