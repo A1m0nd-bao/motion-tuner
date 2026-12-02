@@ -9,13 +9,54 @@ final class AppModel: ObservableObject {
     @Published var selectedListID: String?
     @Published var document: OpenDocument?
     @Published var isBusy = false
-    @Published var status = "准备打开本机 HTML，或从站点拉取当前发布的 Web / Motion 条目。"
+    @Published var status = "点左侧一条目录，预览会打开在这里。文件默认存在桌面的「动效调参」。"
     @Published var errorMessage: String?
     @Published var workFolderPath = ""
+    @Published var windowWidth: CGFloat = 1440
+    @Published var libraryOverride = "auto"
+    @Published var inspectorOverride = "auto"
+    @Published var showTimeline = true
+    @Published var timelineHeight: Double = 220
+    @Published var playhead: Double = 0
+    @Published var isPlaying = false
+    @Published var loopPlayback = true
+    @Published var framesPerSecond = 30
+    @Published var timelineZoom: Double = 140
+    @Published var timecodeUsesFrames = true
+    @Published var focusParamID = ""
+    @Published var focusSection = ""
+    @Published var focusToken = 0
+    @Published var transportToken = 0
+    @Published var transportScript = ""
 
     let engine: TunerEngine?
     private let site = URL(string: "https://a1m0nd-bao.github.io/loci-motion-preview/")!
+    private let workFolderDefaultsKey = "workFolderPath"
     private var previewGeneration = 0
+    private var openGeneration = 0
+    private var openingListID: String?
+    private var selectionTicket = 0
+    private var pendingSelectionID: String?
+    private var busyCount = 0
+    private var playTimer: Timer?
+    private var keyMonitor: Any?
+    private let timelineHeightKey = "timelineHeight"
+    private let libraryOverrideKey = "libraryOverride"
+    private let inspectorOverrideKey = "inspectorOverride"
+    private let showTimelineKey = "showTimeline"
+    private let framesPerSecondKey = "framesPerSecond"
+
+    var libraryShown: Bool {
+        if libraryOverride == "hidden" { return false }
+        if libraryOverride == "shown" { return true }
+        return windowWidth >= 1100
+    }
+
+    var inspectorShown: Bool {
+        if inspectorOverride == "hidden" { return false }
+        if inspectorOverride == "shown" { return true }
+        return windowWidth >= 1024
+    }
 
     init() {
         var loaded: TunerEngine?
@@ -25,10 +66,30 @@ final class AppModel: ObservableObject {
             errorMessage = error.localizedDescription
         }
         engine = loaded
-        if let saved = UserDefaults.standard.string(forKey: "workFolderPath") {
+        if let saved = UserDefaults.standard.string(forKey: workFolderDefaultsKey) {
             workFolderPath = saved
         }
+        let storedHeight = UserDefaults.standard.double(forKey: timelineHeightKey)
+        if storedHeight >= 140 { timelineHeight = storedHeight }
+        if let storedLibrary = UserDefaults.standard.string(forKey: libraryOverrideKey) { libraryOverride = storedLibrary }
+        if let storedInspector = UserDefaults.standard.string(forKey: inspectorOverrideKey) { inspectorOverride = storedInspector }
+        if UserDefaults.standard.object(forKey: showTimelineKey) != nil {
+            showTimeline = UserDefaults.standard.bool(forKey: showTimelineKey)
+        }
+        let storedFPS = UserDefaults.standard.integer(forKey: framesPerSecondKey)
+        if [24, 30, 60].contains(storedFPS) { framesPerSecond = storedFPS }
+        _ = ensureWorkFolder()
         Task { await refreshCatalogs() }
+    }
+
+    var workFolderDisplay: String {
+        let path = workFolderPath
+        guard !path.isEmpty else { return "" }
+        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+        if path == home { return "~" }
+        let prefix = home.hasSuffix("/") ? home : home + "/"
+        if path.hasPrefix(prefix) { return "~/" + path.dropFirst(prefix.count) }
+        return path
     }
 
     var selectedItem: CatalogItem? {
@@ -38,8 +99,8 @@ final class AppModel: ObservableObject {
 
     func refreshCatalogs() async {
         guard let engine else { return }
-        isBusy = true
-        defer { isBusy = false }
+        beginBusy()
+        defer { endBusy() }
         do {
             let sources = try await Self.downloadCatalogs(from: site)
             let index = try engine.parseCatalogs(sources)
@@ -47,6 +108,15 @@ final class AppModel: ObservableObject {
             let counts = index.groups.map { "\($0.title) \($0.items.count)" }.joined(separator: " · ")
             catalogDetail = "已读取线上目录。\(counts)。根目录 manifest.json 不在这里，那是 Lottie / 视频 / GIF。"
             status = catalogDetail
+            if let item = selectedItem {
+                if document?.catalogListID == item.listID, document?.dirty == true {
+                    status = "目录已更新。当前条目还有未存储的修改，没有重新下载。"
+                } else {
+                    pendingSelectionID = nil
+                    selectionTicket += 1
+                    await openCatalogItem(item, forceDownload: true)
+                }
+            }
         } catch {
             errorMessage = "目录拉取失败：\(error.localizedDescription)"
             catalogDetail = "目录还没有读到。可以先打开本机 HTML。"
@@ -69,6 +139,31 @@ final class AppModel: ObservableObject {
         Task { await self.loadLocal(urls) }
     }
 
+    func openFromSelection(_ listID: String) {
+        guard let item = groups.flatMap(\.items).first(where: { $0.listID == listID }) else { return }
+        if selectedListID != listID {
+            selectedListID = listID
+        }
+        if openingListID == listID { return }
+        if document?.catalogListID == listID {
+            pendingSelectionID = nil
+            selectionTicket += 1
+            Task { await openCatalogItem(item, forceDownload: false) }
+            return
+        }
+        if pendingSelectionID == listID { return }
+        pendingSelectionID = listID
+        selectionTicket += 1
+        let ticket = selectionTicket
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard ticket == self.selectionTicket else { return }
+            if self.pendingSelectionID == listID { self.pendingSelectionID = nil }
+            guard self.selectedListID == listID else { return }
+            await self.openCatalogItem(item, forceDownload: false)
+        }
+    }
+
     func pullSelected() {
         guard let item = selectedItem else {
             errorMessage = "先在左侧选一条 Web 或 Motion 条目。"
@@ -78,41 +173,107 @@ final class AppModel: ObservableObject {
     }
 
     func pull(_ item: CatalogItem) async {
-        guard let engine else { return }
-        guard let root = ensureWorkFolder() else { return }
-        isBusy = true
-        status = "正在拉取 \(item.name)…"
-        defer { isBusy = false }
-        do {
-            var doc = try await download(item, engine: engine, workRoot: root)
-            try overlaySidecar(into: &doc)
-            adopt(doc)
-            status = "已拉取 \(item.name)。改数字会刷新预览，存储才写回源文件。"
-        } catch {
-            errorMessage = "拉取失败：\(error.localizedDescription)"
-        }
+        pendingSelectionID = nil
+        selectionTicket += 1
+        selectedListID = item.listID
+        await openCatalogItem(item, forceDownload: true)
     }
 
     func chooseWorkFolder() {
         let panel = NSOpenPanel()
-        panel.title = "存放拉取副本"
-        panel.message = "站点文件会按 Web v1、Web v2、Web v3、Motion 示例分开放在这个文件夹。"
+        panel.title = "更改存放文件夹"
+        panel.message = "以后拉取的文件会放在这里，仍按 Web v1、Web v2、Web v3、Motion 示例分组。不改的话就用桌面的「动效调参」。"
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
         panel.prompt = "使用此文件夹"
+        if !workFolderPath.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: workFolderPath, isDirectory: true)
+        }
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        UserDefaults.standard.set(url.path, forKey: "workFolderPath")
-        workFolderPath = url.path
+        if isForbiddenWorkFolder(url) {
+            errorMessage = "桌面的 motion-tuner 是这个 App 的代码目录，不能当作存放文件夹。"
+            return
+        }
+        rememberWorkFolder(url)
+        status = "之后的副本会放在 \(workFolderDisplay)。"
     }
 
     func setNumber(id: String, _ number: Double) {
         mutate { doc in
             guard let index = doc.analysis.params.firstIndex(where: { $0.id == id }) else { return }
-            doc.analysis.params[index].value = ParamValue(number: number)
+            var next = number
+            let param = doc.analysis.params[index]
+            if param.meaningGroup == "segment" {
+                if let min = param.min { next = max(min, next) }
+                if let max = param.max { next = min(max, next) }
+            }
+            doc.analysis.params[index].value = ParamValue(number: next)
+            doc.dirty = true
+            refreshTimeline(&doc)
+        }
+        schedulePreview()
+    }
+
+    func selectLayer(_ id: String) {
+        guard var doc = document, doc.selectedLayerID != id else { return }
+        guard doc.analysis.layers.contains(where: { $0.id == id }) else { return }
+        doc.selectedLayerID = id
+        document = doc
+    }
+
+    func setLayerNumber(id: String, field: String, _ number: Double) {
+        mutate { doc in
+            guard let index = doc.analysis.layers.firstIndex(where: { $0.id == id }) else { return }
+            switch field {
+            case "x": doc.analysis.layers[index].x = number
+            case "y": doc.analysis.layers[index].y = number
+            case "opacity": doc.analysis.layers[index].opacity = min(1, max(0, number))
+            case "width": doc.analysis.layers[index].width = number
+            case "height": doc.analysis.layers[index].height = number
+            default: return
+            }
             doc.dirty = true
         }
         schedulePreview()
+    }
+
+    func replaceLayerImage() {
+        guard let current = document,
+              let id = current.selectedLayerID,
+              current.analysis.layers.contains(where: { $0.id == id && !$0.imageKind.isEmpty }) else { return }
+        let panel = NSOpenPanel()
+        panel.title = "替换图片"
+        panel.message = "选一张图片。文件会复制到这个条目的目录里，源码里的地址改成相对路径。"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        var types: [UTType] = [.png, .jpeg, .gif, .svg, .tiff]
+        if let webp = UTType(filenameExtension: "webp") { types.append(webp) }
+        panel.allowedContentTypes = types
+        panel.prompt = "替换"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let data = try Data(contentsOf: url)
+            let folder = appendingRelative(current.primaryRelative, to: current.accessRoot).deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let name = uniqueFileName(for: url.lastPathComponent, in: folder)
+            let destination = folder.appendingPathComponent(name)
+            try data.write(to: destination, options: .atomic)
+            let primaryDir = (current.primaryRelative as NSString).deletingLastPathComponent
+            let relative = primaryDir.isEmpty ? name : primaryDir + "/" + name
+            mutate { doc in
+                guard let index = doc.analysis.layers.firstIndex(where: { $0.id == id }) else { return }
+                doc.analysis.layers[index].imageSrc = "./" + name
+                doc.files.removeAll { $0.relativePath == relative }
+                doc.files.append(StoredFile(relativePath: relative, role: "asset", text: nil, data: data, url: destination))
+                doc.dirty = true
+            }
+            status = "图片已放进条目目录。存储后，源码里的地址会改成 ./\(name)。"
+            schedulePreview()
+        } catch {
+            errorMessage = "图片没有换上：\(error.localizedDescription)"
+        }
     }
 
     func setEasing(id: String, _ values: [Double]) {
@@ -120,6 +281,7 @@ final class AppModel: ObservableObject {
             guard let index = doc.analysis.params.firstIndex(where: { $0.id == id }) else { return }
             doc.analysis.params[index].value = ParamValue(easing: values)
             doc.dirty = true
+            refreshTimeline(&doc)
         }
         schedulePreview()
     }
@@ -129,6 +291,7 @@ final class AppModel: ObservableObject {
             guard let index = doc.analysis.params.firstIndex(where: { $0.id == id }) else { return }
             doc.analysis.params[index].confirmed = confirmed
             doc.dirty = true
+            refreshTimeline(&doc)
         }
         schedulePreview()
     }
@@ -136,6 +299,119 @@ final class AppModel: ObservableObject {
     func replay() {
         previewGeneration += 1
         rebuildPreview()
+    }
+
+    func toggleLibrary() {
+        libraryOverride = libraryShown ? "hidden" : "shown"
+        UserDefaults.standard.set(libraryOverride, forKey: libraryOverrideKey)
+    }
+
+    func toggleInspector() {
+        inspectorOverride = inspectorShown ? "hidden" : "shown"
+        UserDefaults.standard.set(inspectorOverride, forKey: inspectorOverrideKey)
+    }
+
+    func toggleTimeline() {
+        showTimeline.toggle()
+        UserDefaults.standard.set(showTimeline, forKey: showTimelineKey)
+    }
+
+    func setTimelineHeight(_ height: Double, windowHeight: CGFloat) {
+        let cap = min(420, max(160, windowHeight - 280))
+        timelineHeight = min(cap, max(140, height))
+        UserDefaults.standard.set(timelineHeight, forKey: timelineHeightKey)
+    }
+
+    func zoomTimeline(by factor: Double) {
+        timelineZoom = min(800, max(40, timelineZoom * factor))
+    }
+
+    func setFrameRate(_ fps: Int) {
+        guard [24, 30, 60].contains(fps) else { return }
+        framesPerSecond = fps
+        UserDefaults.standard.set(fps, forKey: framesPerSecondKey)
+        if isPlaying { startPlayback() }
+    }
+
+    func toggleTimecode() {
+        timecodeUsesFrames.toggle()
+    }
+
+    func toggleLoop() {
+        loopPlayback.toggle()
+    }
+
+    func togglePlayback() {
+        if isPlaying { stopPlayback() } else { startPlayback() }
+    }
+
+    func goToStart() {
+        seek(to: 0, pause: true)
+    }
+
+    func goToEnd() {
+        seek(to: document?.analysis.timeline.duration ?? 0, pause: true)
+    }
+
+    func step(frames: Int) {
+        let delta = Double(frames) / Double(framesPerSecond)
+        seek(to: playhead + delta, pause: true)
+    }
+
+    func seek(to time: Double, pause: Bool) {
+        if pause { stopPlayback() }
+        let duration = max(0, document?.analysis.timeline.duration ?? 0)
+        playhead = duration > 0 ? min(max(0, time), duration) : max(0, time)
+        pushSeek()
+    }
+
+    func focusTimeline(section: String, paramID: String, time: Double?) {
+        if let layer = document?.analysis.layers.first(where: { $0.label == section || $0.id == section }) {
+            selectLayer(layer.id)
+        }
+        focusSection = section
+        focusParamID = paramID
+        focusToken += 1
+        if let time { seek(to: time, pause: true) }
+    }
+
+    func installTransportKeys() {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            return MainActor.assumeIsolated {
+                if event.modifierFlags.contains(.command) { return event }
+                if Self.textIsFocused(event) { return event }
+                guard self.document != nil else { return event }
+                let shift = event.modifierFlags.contains(.shift)
+                switch event.keyCode {
+                case 49:
+                    self.togglePlayback()
+                    return nil
+                case 123:
+                    self.step(frames: shift ? -10 : -1)
+                    return nil
+                case 124:
+                    self.step(frames: shift ? 10 : 1)
+                    return nil
+                case 115:
+                    self.goToStart()
+                    return nil
+                case 119:
+                    self.goToEnd()
+                    return nil
+                default:
+                    return event
+                }
+            }
+        }
+    }
+
+    func applyState(controlID: String, optionID: String) {
+        mutate { doc in
+            doc.previewStateToken += 1
+            doc.previewStateScript = "window.__tunerApplyState && window.__tunerApplyState(\(jsLiteral(controlID)), \(jsLiteral(optionID)))"
+        }
     }
 
     func save() {
@@ -170,6 +446,10 @@ final class AppModel: ObservableObject {
         panel.canCreateDirectories = true
         panel.prompt = "存储到这里"
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        if isForbiddenWorkFolder(url) {
+            errorMessage = "桌面的 motion-tuner 是这个 App 的代码目录，不能写进去。"
+            return
+        }
         do {
             var copy = doc
             try write(&copy, to: url, rebind: true)
@@ -192,13 +472,68 @@ final class AppModel: ObservableObject {
     }
 
     private func ensureWorkFolder() -> URL? {
-        if !workFolderPath.isEmpty {
-            let url = URL(fileURLWithPath: workFolderPath)
-            if FileManager.default.fileExists(atPath: url.path) { return url }
+        let saved = workFolderPath.isEmpty ? nil : URL(fileURLWithPath: (workFolderPath as NSString).expandingTildeInPath, isDirectory: true)
+        var target = defaultWorkFolderURL()
+        var replacedForbidden = false
+        if let saved, !isForbiddenWorkFolder(saved) {
+            target = saved
+        } else if saved != nil {
+            replacedForbidden = true
         }
-        chooseWorkFolder()
-        guard !workFolderPath.isEmpty else { return nil }
-        return URL(fileURLWithPath: workFolderPath)
+        if isForbiddenWorkFolder(target) {
+            errorMessage = "不能把副本放进桌面的 motion-tuner。那是这个 App 的代码目录。"
+            return nil
+        }
+        do {
+            try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        } catch {
+            errorMessage = "无法创建存放文件夹：\(error.localizedDescription)"
+            return nil
+        }
+        rememberWorkFolder(target)
+        if replacedForbidden {
+            errorMessage = "桌面的 motion-tuner 是这个 App 的代码目录，不能存放副本。已改用桌面的「动效调参」。"
+        }
+        return target
+    }
+
+    private func rememberWorkFolder(_ url: URL) {
+        let path = url.standardizedFileURL.path
+        guard workFolderPath != path else { return }
+        workFolderPath = path
+        UserDefaults.standard.set(path, forKey: workFolderDefaultsKey)
+    }
+
+    private func defaultWorkFolderURL() -> URL {
+        desktopDirectory().appendingPathComponent("动效调参", isDirectory: true)
+    }
+
+    private func forbiddenCheckoutURL() -> URL {
+        desktopDirectory().appendingPathComponent("motion-tuner", isDirectory: true)
+    }
+
+    private func desktopDirectory() -> URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop", isDirectory: true)
+    }
+
+    private func isForbiddenWorkFolder(_ url: URL) -> Bool {
+        let forbidden = standardizedDirectoryPath(forbiddenCheckoutURL())
+        let candidate = standardizedDirectoryPath(url)
+        return candidate == forbidden || candidate.hasPrefix(forbidden + "/")
+    }
+
+    private func standardizedDirectoryPath(_ url: URL) -> String {
+        url.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    private func beginBusy() {
+        busyCount += 1
+        isBusy = true
+    }
+
+    private func endBusy() {
+        busyCount = max(0, busyCount - 1)
+        isBusy = busyCount > 0
     }
 
     private func mutate(_ body: (inout OpenDocument) -> Void) {
@@ -218,8 +553,65 @@ final class AppModel: ObservableObject {
     }
 
     private func adopt(_ document: OpenDocument) {
+        stopPlayback()
+        playhead = 0
+        focusParamID = ""
+        focusSection = ""
         self.document = document
+        pushSeek()
         schedulePreview()
+    }
+
+    private func refreshTimeline(_ doc: inout OpenDocument) {
+        guard let engine else { return }
+        if let timeline = try? engine.rebuildTimeline(doc.analysis) {
+            doc.analysis.timeline = timeline
+            if timeline.duration > 0, playhead > timeline.duration { playhead = timeline.duration }
+        }
+    }
+
+    private func startPlayback() {
+        guard document != nil else { return }
+        isPlaying = true
+        playTimer?.invalidate()
+        let interval = 1 / Double(framesPerSecond)
+        playTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.advanceFrame() }
+        }
+    }
+
+    private func stopPlayback() {
+        isPlaying = false
+        playTimer?.invalidate()
+        playTimer = nil
+    }
+
+    private func advanceFrame() {
+        guard isPlaying else { return }
+        let duration = max(0, document?.analysis.timeline.duration ?? 0)
+        var next = playhead + 1 / Double(framesPerSecond)
+        if duration > 0, next >= duration - 0.0001 {
+            if loopPlayback { next = 0 } else {
+                next = duration
+                stopPlayback()
+            }
+        }
+        playhead = next
+        pushSeek()
+    }
+
+    private func pushSeek() {
+        guard document?.analysis.timeline.seek != "none" else {
+            transportScript = ""
+            return
+        }
+        transportToken += 1
+        transportScript = "window.__tunerSeek && window.__tunerSeek(\(playhead))"
+    }
+
+    private static func textIsFocused(_ event: NSEvent) -> Bool {
+        guard let responder = event.window?.firstResponder else { return false }
+        return responder is NSTextView
     }
 
     private func loadLocal(_ urls: [URL]) async {
@@ -248,6 +640,7 @@ final class AppModel: ObservableObject {
             var doc = try makeDocument(files: files, accessRoot: accessRoot, name: displayName(for: files), motionVersion: "", engine: engine)
             try overlaySidecar(into: &doc)
             adopt(doc)
+            selectedListID = nil
             status = "已打开 \(doc.name)。"
         } catch {
             errorMessage = "打开失败：\(error.localizedDescription)"
@@ -264,6 +657,139 @@ final class AppModel: ObservableObject {
             let name = url.deletingPathExtension().lastPathComponent
             return name == stem || name.hasPrefix(stem + "-") || name.hasPrefix(stem)
         }
+    }
+
+    private func openCatalogItem(_ item: CatalogItem, forceDownload: Bool) async {
+        guard let engine else { return }
+        if !forceDownload {
+            if openingListID == item.listID { return }
+            if document?.catalogListID == item.listID {
+                openGeneration += 1
+                openingListID = nil
+                return
+            }
+        }
+        openingListID = item.listID
+        openGeneration += 1
+        let generation = openGeneration
+        var startedBusy = false
+        defer {
+            if startedBusy { endBusy() }
+            if openGeneration == generation, openingListID == item.listID {
+                openingListID = nil
+            }
+        }
+        guard let root = ensureWorkFolder() else { return }
+        if !forceDownload {
+            do {
+                if var local = try openLocal(item, engine: engine, workRoot: root) {
+                    guard openGeneration == generation else { return }
+                    local.catalogListID = item.listID
+                    try overlaySidecar(into: &local)
+                    adopt(local)
+                    status = "已打开 \(item.name)。改数字会刷新预览，存储才写回源文件。"
+                    return
+                }
+            } catch {
+                guard openGeneration == generation else { return }
+                errorMessage = "打开本地副本失败：\(error.localizedDescription)"
+                return
+            }
+        }
+        beginBusy()
+        startedBusy = true
+        status = "正在拉取 \(item.name)…"
+        do {
+            var doc = try await download(item, engine: engine, workRoot: root)
+            guard openGeneration == generation else { return }
+            doc.catalogListID = item.listID
+            try overlaySidecar(into: &doc)
+            adopt(doc)
+            status = "已拉取 \(item.name)。改数字会刷新预览，存储才写回源文件。"
+        } catch {
+            guard openGeneration == generation else { return }
+            errorMessage = "拉取失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func openLocal(_ item: CatalogItem, engine: TunerEngine, workRoot: URL) throws -> OpenDocument? {
+        switch item.group {
+        case "motion":
+            return try openLocalMotion(item, engine: engine, workRoot: workRoot)
+        case "web-v1":
+            return try openLocalWebComponent(item, engine: engine, workRoot: workRoot)
+        default:
+            return try openLocalRelease(item, engine: engine, workRoot: workRoot)
+        }
+    }
+
+    private func openLocalMotion(_ item: CatalogItem, engine: TunerEngine, workRoot: URL) throws -> OpenDocument? {
+        let folder = workRoot.appendingPathComponent("motion", isDirectory: true).appendingPathComponent(item.id, isDirectory: true)
+        let fileURL = folder.appendingPathComponent("index.html")
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
+        let html = try String(contentsOf: fileURL, encoding: .utf8)
+        let files = [StoredFile(relativePath: "index.html", role: "html", text: html, data: nil, url: fileURL)]
+        return try makeDocument(files: files, accessRoot: folder, name: item.name, motionVersion: "motion", engine: engine, controls: item.controls, identity: item.id)
+    }
+
+    private func openLocalWebComponent(_ item: CatalogItem, engine: TunerEngine, workRoot: URL) throws -> OpenDocument? {
+        guard let script = item.files.first else { return nil }
+        let folder = workRoot.appendingPathComponent(item.group, isDirectory: true).appendingPathComponent(item.id, isDirectory: true)
+        let scriptName = (script.path as NSString).lastPathComponent
+        let scriptURL = folder.appendingPathComponent(scriptName)
+        guard FileManager.default.fileExists(atPath: scriptURL.path) else { return nil }
+        let data = try Data(contentsOf: scriptURL)
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw TunerError.message("组件脚本不是 UTF-8。")
+        }
+        let exports = try engine.componentExports(text)
+        let previewURL = folder.appendingPathComponent("preview.html")
+        let preview: String
+        if FileManager.default.fileExists(atPath: previewURL.path),
+           let existing = try? String(contentsOf: previewURL, encoding: .utf8),
+           !existing.isEmpty {
+            preview = existing
+        } else {
+            preview = try engine.webPreview(WebPreviewRequest(
+                id: item.id,
+                name: item.name,
+                scriptFile: scriptName,
+                defineExport: exports.defineExport,
+                markupExport: exports.markupExport,
+                cssExport: exports.cssExport
+            ))
+            try preview.write(to: previewURL, atomically: true, encoding: .utf8)
+        }
+        let files = [
+            StoredFile(relativePath: scriptName, role: "script", text: text, data: nil, url: scriptURL),
+            StoredFile(relativePath: "preview.html", role: "preview-shell", text: preview, data: nil, url: previewURL),
+        ]
+        var doc = try makeDocument(files: files, accessRoot: folder, name: item.name, motionVersion: item.motionVersion, engine: engine, controls: item.controls, catalogDuration: item.catalogDuration, identity: item.id)
+        doc.componentTag = exports.tag
+        return doc
+    }
+
+    private func openLocalRelease(_ item: CatalogItem, engine: TunerEngine, workRoot: URL) throws -> OpenDocument? {
+        guard !item.files.isEmpty else { return nil }
+        let groupRoot = workRoot.appendingPathComponent(item.group, isDirectory: true)
+        let listed = item.files.map { stripQuery($0.path) }
+        let ready = listed.allSatisfy { relative in
+            FileManager.default.fileExists(atPath: appendingRelative(relative, to: groupRoot).path)
+        }
+        guard ready else { return nil }
+        var files: [StoredFile] = []
+        var seen = Set<String>()
+        for remote in item.files {
+            let relative = stripQuery(remote.path)
+            if seen.contains(relative) { continue }
+            let url = appendingRelative(relative, to: groupRoot)
+            let data = try Data(contentsOf: url)
+            seen.insert(relative)
+            files.append(storedFile(relative: relative, role: roleFor(relative, suggested: remote.role), data: data, url: url))
+        }
+        try absorbReferences(into: &files, accessRoot: groupRoot, engine: engine, seen: &seen)
+        guard !files.isEmpty else { return nil }
+        return try makeDocument(files: files, accessRoot: groupRoot, name: item.name, motionVersion: item.motionVersion, engine: engine, controls: item.controls, catalogDuration: item.catalogDuration, identity: item.id)
     }
 
     private func download(_ item: CatalogItem, engine: TunerEngine, workRoot: URL) async throws -> OpenDocument {
@@ -416,7 +942,11 @@ final class AppModel: ObservableObject {
             previewRoot: nil,
             previewURL: nil,
             previewScript: "",
-            previewToken: 0
+            previewToken: 0,
+            previewStateToken: 0,
+            previewStateScript: "",
+            catalogListID: nil,
+            selectedLayerID: nil
         )
     }
 
@@ -436,6 +966,33 @@ final class AppModel: ObservableObject {
                 document.analysis.params[index].confirmed = true
             }
             if !same { changed = true }
+        }
+        for incoming in decoded.layers ?? [] {
+            guard let index = document.analysis.layers.firstIndex(where: { $0.id == incoming.id }) else { continue }
+            if let x = incoming.x, document.analysis.layers[index].x != x {
+                document.analysis.layers[index].x = x
+                changed = true
+            }
+            if let y = incoming.y, document.analysis.layers[index].y != y {
+                document.analysis.layers[index].y = y
+                changed = true
+            }
+            if let opacity = incoming.opacity, document.analysis.layers[index].opacity != opacity {
+                document.analysis.layers[index].opacity = opacity
+                changed = true
+            }
+            if let width = incoming.width, document.analysis.layers[index].width != width {
+                document.analysis.layers[index].width = width
+                changed = true
+            }
+            if let height = incoming.height, document.analysis.layers[index].height != height {
+                document.analysis.layers[index].height = height
+                changed = true
+            }
+            if let imageSrc = incoming.imageSrc, !imageSrc.isEmpty, document.analysis.layers[index].imageSrc != imageSrc {
+                document.analysis.layers[index].imageSrc = imageSrc
+                changed = true
+            }
         }
         if changed {
             document.dirty = true
@@ -463,7 +1020,7 @@ final class AppModel: ObservableObject {
             }
             doc.previewRoot = temp
             doc.previewURL = appendingRelative(doc.primaryRelative, to: temp)
-            doc.previewScript = (try? engine.previewScript(doc.analysis, tag: doc.componentTag)) ?? ""
+            doc.previewScript = (try? engine.previewScript(doc.analysis, tag: doc.componentTag, selectedLayerID: doc.selectedLayerID ?? "")) ?? ""
             doc.previewToken += 1
             document = doc
             if let stalePreview {
@@ -708,10 +1265,45 @@ final class AppModel: ObservableObject {
 
 private struct SidecarFile: Decodable {
     var params: [SidecarParam]
+    var layers: [SidecarLayer]?
 }
 
 private struct SidecarParam: Decodable {
     var key: String
     var role: String
     var value: ParamValue
+}
+
+private struct SidecarLayer: Decodable {
+    var id: String
+    var x: Double?
+    var y: Double?
+    var opacity: Double?
+    var width: Double?
+    var height: Double?
+    var imageSrc: String?
+}
+
+private func jsLiteral(_ text: String) -> String {
+    let escaped = text
+        .replacingOccurrences(of: "\\", with: "\\\\")
+        .replacingOccurrences(of: "\"", with: "\\\"")
+    return "\"\(escaped)\""
+}
+
+private func uniqueFileName(for original: String, in folder: URL) -> String {
+    let cleaned = original
+        .replacingOccurrences(of: "/", with: "-")
+        .replacingOccurrences(of: ":", with: "-")
+    let base = (cleaned as NSString).deletingPathExtension
+    let ext = (cleaned as NSString).pathExtension
+    var name = cleaned.isEmpty ? "image.png" : cleaned
+    var destination = folder.appendingPathComponent(name)
+    var index = 2
+    while FileManager.default.fileExists(atPath: destination.path) && index < 40 {
+        name = ext.isEmpty ? "\(base)-\(index)" : "\(base)-\(index).\(ext)"
+        destination = folder.appendingPathComponent(name)
+        index += 1
+    }
+    return name
 }

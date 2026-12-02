@@ -220,8 +220,8 @@ const gift = TunerCore.analyzeItem({
 });
 const giftDuration = param(gift, "duration", "attribute");
 check("gift attribute", giftDuration && giftDuration.value === 0.48 && giftDuration.unit === "s");
-const curves = gift.params.filter((item) => item.role === "literal-candidate" && item.type === "easing");
-check("curves unconfirmed", curves.length > 0 && curves.every((item) => item.confirmed === false));
+const curves = gift.params.filter((item) => item.type === "easing" && item.confirmed);
+check("gift curves labeled", curves.length > 0 && curves.every((item) => /缓动/.test(item.label) && !String(item.key).startsWith("ease@")), curves.map((item) => item.label).slice(0, 4).join(" | "));
 const before = read("gift.html");
 const giftEdited = TunerCore.applyEdits({ analysis: gift, files: [{ name: "gift.html", role: "html", text: before }] }).files[0].text;
 check("curves not written", giftEdited === before);
@@ -275,7 +275,359 @@ const shell = TunerCore.analyzeItem({
   name: "外壳",
   files: [{ name: "relic.html", role: "html", text: '<!doctype html><body><iframe data-srcdoc="' + "x".repeat(3000) + '"></iframe></body>' }],
 });
-check("inline shell", shell.readOnly === true && shell.params.length === 0);
+check("inline shell", shell.readOnly === true && shell.params.length === 0 && shell.layers.length === 0);
+
+console.log("labels, css, segments, layers");
+const sample = TunerCore.analyzeItem({
+  id: "sample-popup",
+  name: "碰杯弹窗",
+  catalogDuration: 3.9,
+  files: [{
+    name: "sample.html",
+    role: "html",
+    text: `<!doctype html><style>
+.s2{right:5px;top:19px;animation-delay:1.1s}
+.paid-halo{animation:paid-breathe 3.6s ease-in-out infinite}
+.playing .arrow{animation:nudge .58s both}
+@keyframes nudge{0%{transform:translateX(0);animation-timing-function:cubic-bezier(.4,0,.7,1)}18%{transform:translateX(1px);animation-timing-function:cubic-bezier(.16,1,.3,1)}100%{transform:translateX(0)}}
+.filter{filter:none}
+</style>
+<svg id="gem-card" width="67" height="70">
+  <filter id="filter17_if_6984_39930"></filter>
+  <linearGradient id="paint24_linear_6984_39930"></linearGradient>
+  <clipPath id="home-fill"><rect class="reveal" width="24" height="24"/></clipPath>
+  <image id="image0_7_164065" width="10" height="10" href="data:image/png;base64,${"A".repeat(80)}"/>
+</svg>
+<i class="paid-spark s2"></i>
+<img class="hand left" alt="" src="">
+<script>
+const duration=3900;
+function openPopup(){}
+const leftFrames=[
+{offset:.22,transform:'translate(3px,-1px)',easing:'cubic-bezier(.16,.8,.24,1)'}
+];
+animate(this.house, { y: 1 }, { times: [0, 0.2, 1], ease: [0.22, 1, 0.36, 1] });
+animate(node, { x: 1 }, { duration: DUR * 0.7 });
+function unnamed(){ return { duration: 0.33 }; }
+</script>`,
+  }, {
+    name: "vendor-inline.html",
+    role: "html",
+    text: "<!doctype html><script>/* @license */\nvar lo={\"motion-reveal\":\"x\"};" + "function applyToOptions(e){e.duration=800;e.ease=[0.1,0.2,0.3,0.4];}".repeat(80) + "\nfunction defineWidget(animate){ const DURATION = 1.25; }\n</script>",
+  }],
+});
+const breathe = sample.params.find((item) => item.label === "paid-breathe 时长 3.6 秒");
+const delay = sample.params.find((item) => item.label === "s2 动画延迟 1.1 秒");
+const nudge = sample.params.find((item) => item.label === "nudge 时长 0.58 秒");
+const nudgeEase = sample.params.find((item) => item.label === "nudge 缓动 · 18%");
+const nudgeStop = sample.params.find((item) => item.label === "nudge 分段时间点 18%");
+const popup = sample.params.find((item) => item.label === "弹窗总时长 3900 毫秒");
+const cup = sample.params.find((item) => item.label === "左杯缓动 · offset 0.22");
+const houseEase = sample.params.find((item) => item.label === "房屋缓动" || item.label.startsWith("房屋"));
+const houseStop = sample.params.find((item) => item.group === "segment" && item.value === 0.2);
+const anon = sample.params.find((item) => item.value === 0.33 && item.role === "literal-candidate");
+check("paid-breathe labeled", breathe && breathe.confirmed && breathe.unit === "s-css" && breathe.group === "duration", breathe && breathe.label);
+check("s2 delay labeled", delay && delay.confirmed && delay.value === 1.1 && delay.group === "delay");
+check("nudge duration", nudge && nudge.confirmed && nudge.value === 0.58);
+check("nudge easing", nudgeEase && nudgeEase.confirmed && nudgeEase.type === "easing");
+check("nudge segment", nudgeStop && nudgeStop.unit === "percent" && nudgeStop.min === 0 && nudgeStop.max === 100);
+check("popup duration label", popup && popup.unit === "ms" && popup.confirmed);
+check("left cup ease", cup && cup.confirmed && cup.value.join(",") === "0.16,0.8,0.24,1");
+check("house ease or segment", !!houseEase && !!houseStop);
+check("ratio not a param", !sample.params.some((item) => item.value === 0.7 && item.group === "duration"));
+check("anonymous stays candidate", anon && anon.confirmed === false);
+check("vendor 800 skipped", !sample.params.some((item) => item.value === 800));
+check("widget const kept", sample.params.some((item) => item.value === 1.25 && item.confirmed));
+const gem = sample.layers.find((layer) => layer.label === "gem-card");
+const noise = sample.layers.find((layer) => /filter17|paint24/.test(layer.label + layer.selector));
+const fill = sample.layers.find((layer) => layer.selector === "#home-fill");
+const spark = sample.layers.find((layer) => layer.selector === ".paid-spark.s2");
+const picture = sample.layers.find((layer) => layer.imageKind === "svg-image");
+check("gem size", gem && gem.width === 67 && gem.height === 70);
+check("noise filtered", !noise);
+check("home-fill kept", !!fill);
+check("spark position", spark && spark.x === 5 && spark.xAxis === "right" && spark.y === 19 && spark.yAxis === "top", JSON.stringify(spark && { x: spark.x, xAxis: spark.xAxis, y: spark.y }));
+check("image binding", picture && picture.bindings.image.kind === "image-data" && picture.imageSrc === "");
+spark.x = 9;
+nudge.value = 0.7;
+anon.value = 9;
+picture.imageSrc = "./gem.png";
+houseStop.value = 5;
+const sampleHTML = `<!doctype html><style>
+.s2{right:5px;top:19px;animation-delay:1.1s}
+.paid-halo{animation:paid-breathe 3.6s ease-in-out infinite}
+.playing .arrow{animation:nudge .58s both}
+@keyframes nudge{0%{transform:translateX(0);animation-timing-function:cubic-bezier(.4,0,.7,1)}18%{transform:translateX(1px);animation-timing-function:cubic-bezier(.16,1,.3,1)}100%{transform:translateX(0)}}
+.filter{filter:none}
+</style>
+<svg id="gem-card" width="67" height="70">
+  <filter id="filter17_if_6984_39930"></filter>
+  <linearGradient id="paint24_linear_6984_39930"></linearGradient>
+  <clipPath id="home-fill"><rect class="reveal" width="24" height="24"/></clipPath>
+  <image id="image0_7_164065" width="10" height="10" href="data:image/png;base64,${"A".repeat(80)}"/>
+</svg>
+<i class="paid-spark s2"></i>
+<img class="hand left" alt="" src="">
+<script>
+const duration=3900;
+function openPopup(){}
+const leftFrames=[
+{offset:.22,transform:'translate(3px,-1px)',easing:'cubic-bezier(.16,.8,.24,1)'}
+];
+animate(this.house, { y: 1 }, { times: [0, 0.2, 1], ease: [0.22, 1, 0.36, 1] });
+animate(node, { x: 1 }, { duration: DUR * 0.7 });
+function unnamed(){ return { duration: 0.33 }; }
+</script>`;
+const written = TunerCore.applyEdits({
+  analysis: sample,
+  files: [{ name: "sample.html", role: "html", text: sampleHTML }, { name: "vendor-inline.html", role: "html", text: "ignored" }],
+}).files[0].text;
+check("spark x written", written.includes("right:9px") && !written.includes("right:5px"));
+check("nudge written", written.includes("nudge .70s") || written.includes("nudge .7s"));
+check("candidate not written", written.includes("duration: 0.33") || written.includes("duration:0.33"));
+check("image replaced", written.includes('href="./gem.png"') && !written.includes("base64," + "A".repeat(20)));
+check("segment clamped", written.includes("0.2") === false || written.includes("times: [0, 1, 1]") || written.includes("times: [0, 1.00, 1]") || /times:\s*\[0,\s*1[,.]/.test(written), written.match(/times:\s*\[[^\]]+\]/)?.[0]);
+check("ratio expression kept", written.includes("DUR * 0.7"));
+const reopened = TunerCore.analyzeItem({ id: "sample-popup", name: "碰杯弹窗", files: [{ name: "sample.html", role: "html", text: written }] });
+const sparkAgain = reopened.layers.find((layer) => layer.selector === ".paid-spark.s2");
+const pictureAgain = reopened.layers.find((layer) => layer.imageKind === "svg-image");
+check("reopen position", sparkAgain && sparkAgain.x === 9);
+check("reopen image", pictureAgain && pictureAgain.imageSrc === "./gem.png");
+
+if (live) {
+  const paid = TunerCore.analyzeItem({ id: "sipplay-paid-reward", name: "付费权益奖励", files: [{ name: "paid.html", role: "html", text: read("paid.html") }] });
+  check("live paid breathe", paid.params.some((item) => item.label === "paid-breathe 时长 3.6 秒" && item.confirmed));
+  check("live paid delay", paid.params.some((item) => item.label === "s2 动画延迟 1.1 秒" && item.value === 1.1));
+  check("live paid gem", paid.layers.some((layer) => layer.selector === "#gem-card"));
+  const arrow = TunerCore.analyzeItem({ id: "sipplay-image-arrow-toggle", name: "图片箭头", files: [{ name: "image-arrow.html", role: "html", text: read("image-arrow.html") }] });
+  check("live nudge", arrow.params.some((item) => item.label === "nudge 时长 0.58 秒" && item.confirmed));
+  const autoItem = TunerCore.analyzeItem({ id: "sipplay-auto-photos", name: "Auto Photos", files: [{ name: "auto.html", role: "html", text: read("auto.html") }] });
+  check("live guide label", autoItem.params.some((item) => item.label === "guide 时长 5.6 秒"));
+  check("live fade", autoItem.params.some((item) => item.label === "淡出时长 100 毫秒") && autoItem.params.some((item) => item.label === "淡入时长 120 毫秒"));
+  const ice = TunerCore.analyzeItem({ id: "sipplay-ice-hockey-button-lite", name: "Ice Hockey", files: [{ name: "ice.html", role: "html", text: read("ice.html") }] });
+  check("live omega", ice.params.some((item) => item.key === "omega" && item.value === 20 && /omega/.test(item.label)));
+  check("live ice limit", ice.notices.some((note) => note.includes("data URI") || note.includes("omega")));
+  const pin = TunerCore.analyzeItem({
+    id: "sipplay-pin-toggle-v2",
+    name: "图钉",
+    files: [{ name: "pin.html", role: "html", text: read("pin-v2.html") }, { name: "pin.js", role: "script", text: read("pin-v2.js") }],
+  });
+  check("live pin no vendor duration", !pin.params.some((item) => item.value === 800 || item.value === 300));
+  const cheersLive = TunerCore.analyzeItem({ id: "sipplay-cheers-popup", name: "碰杯", catalogDuration: 3.9, files: [{ name: "cheers.html", role: "html", text: read("cheers.html") }] });
+  check("live popup label", cheersLive.params.some((item) => item.label === "弹窗总时长 3900 毫秒"));
+  check("live left cup", cheersLive.params.some((item) => item.label === "左杯缓动 · offset 0.22" && item.confirmed));
+  check("live cup translate", cheersLive.params.some((item) => item.label === "左杯 · offset 0.22 · 位移 x 3 像素" && item.unit === "px"));
+  check("live ice status", ice.coverage && ice.coverage.level === "limited" && ice.coverage.title === "仅限制可改");
+  const paidTwice = TunerCore.analyzeItem({
+    id: "sipplay-paid-reward",
+    name: "付费",
+    files: [
+      { name: "paid-reward/index.html", role: "html", text: read("paid.html") },
+      { name: "paid-reward/paid-reward.html", role: "html", text: read("paid.html") },
+    ],
+  });
+  const paidOnce = TunerCore.analyzeItem({ id: "sipplay-paid-reward", name: "付费", files: [{ name: "paid.html", role: "html", text: read("paid.html") }] });
+  check("live paid deduped", paidTwice.layers.length === paidOnce.layers.length && paidTwice.params.length === paidOnce.params.length);
+  check("live paid no hint layer", !paidTwice.layers.some((layer) => layer.label === "hint"));
+  if (fs.existsSync(path.join(research, "plane.html"))) {
+    const plane = TunerCore.analyzeItem({ id: "sipplay-paper-plane", name: "纸飞机", files: [{ name: "plane.html", role: "html", text: read("plane.html") }] });
+    check("live plane scale", plane.params.some((item) => item.section === "plane-flight" && item.label.includes("缩放 0.94")));
+    check("live plane no caption", !plane.layers.some((layer) => /hint|caption|zoom/.test(layer.label)));
+  }
+  if (fs.existsSync(path.join(research, "voice.html"))) {
+    const voice = TunerCore.analyzeItem({ id: "sipplay-voice-input-wave", name: "语音", files: [{ name: "voice.html", role: "html", text: read("voice.html") }] });
+    check("live voice coeffs", voice.params.some((item) => item.label === "局部起伏 0.04" && item.unit === "unitless") && voice.coverage.level === "limited");
+  }
+  if (fs.existsSync(path.join(research, "bottom.js"))) {
+    const bottom = TunerCore.analyzeItem({ id: "sipplay-bottom-bar", name: "底栏", files: [{ name: "bottom.js", role: "script", text: read("bottom.js") }] });
+    check("live bottom icons", ["首页 时长 0.56 秒", "聊天 时长 0.64 秒", "添加 时长 0.46 秒", "用户 时长 0.64 秒"].every((label) => bottom.params.some((item) => item.label === label && item.confirmed)));
+    check("live bottom status", bottom.coverage.level === "limited");
+  }
+}
+
+console.log("groups, status, keyframe values");
+const motionPage = `<!doctype html><style>
+p.hint{color:#999}.selection-demo-zoom{transform:scale(4)}
+.scene{position:absolute;left:8px;top:9px}
+@keyframes nudge{0%{transform:translateX(0)}18%{transform:translateX(.55px);opacity:.4}100%{transform:translateX(0)}}
+@keyframes plane-flight{15%{transform:translate(-1.1px,1.1px) scale(.94);opacity:1}40%{transform:translate(18px,-18px) scale(.86);opacity:0}}
+</style><p class="hint">说明</p><div class="selection-demo-zoom"></div><div class="scene"></div>
+<img class="hand left" src=""><script>
+const leftFrames=[{offset:.22,transform:'translate(3px,-1px) rotate(1deg)'}];
+const items=[{label:"首页", duration:0.56},{label:"聊天", duration:0.64}];
+animate(this.house, { scale: [null, 0.97, 1] }, { times: [0, 0.5, 1] });
+animate(this.house, { y: [null, 1 + strength * 0.2, 0] });
+const fillCurve = [0.6, 0, 0.4, 1];
+</script>`;
+const grouped = TunerCore.analyzeItem({
+  id: "grouped",
+  name: "碰杯",
+  files: [
+    { name: "page.html", role: "html", text: motionPage },
+    { name: "copy.html", role: "html", text: motionPage },
+  ],
+});
+check("deduped layers", grouped.layers.length === TunerCore.analyzeItem({ id: "grouped", name: "碰杯", files: [{ name: "page.html", role: "html", text: motionPage }] }).layers.length);
+check("chrome dropped", !grouped.layers.some((layer) => /hint|zoom|selection-demo/.test(layer.label)) && grouped.layers.some((layer) => layer.selector === ".scene"));
+check("sections split", new Set(grouped.params.map((item) => item.section)).has("nudge") && new Set(grouped.params.map((item) => item.section)).has("plane-flight") && new Set(grouped.params.map((item) => item.section)).has("左杯"));
+check("no doubled wording", !grouped.params.some((item) => /分段 分段|0\.55, 0, 0\.85/.test(item.label)));
+check("icon durations", grouped.params.some((item) => item.label === "首页 时长 0.56 秒" && item.confirmed) && grouped.params.some((item) => item.label === "聊天 时长 0.64 秒"));
+check("fill curve", grouped.params.some((item) => item.label === "填白曲线" && item.confirmed));
+check("house scale literal", grouped.params.some((item) => item.label.includes("缩放 0.97") && item.section === "房屋"));
+check("ratio array skipped", !grouped.params.some((item) => item.value === 0.2 && item.group === "transform"));
+const nudgeX = grouped.params.find((item) => item.label === "nudge · 18% · 位移 x 0.55 像素");
+const cupX = grouped.params.find((item) => item.label === "左杯 · offset 0.22 · 位移 x 3 像素");
+const cupRot = grouped.params.find((item) => item.label === "左杯 · offset 0.22 · 旋转 1 度");
+const planeScale = grouped.params.find((item) => item.label.includes("plane-flight · 15%") && item.label.includes("缩放"));
+const planeOpacity = grouped.params.find((item) => item.label.includes("plane-flight · 40%") && item.label.includes("不透明度"));
+check("nudge x", nudgeX && nudgeX.unit === "px" && nudgeX.value === 0.55);
+check("cup rotate", cupRot && cupRot.unit === "deg" && cupRot.value === 1);
+check("plane opacity", planeOpacity && planeOpacity.value === 0);
+nudgeX.value = 1.25;
+cupX.value = 6;
+planeScale.value = 0.5;
+const both = TunerCore.applyEdits({ analysis: grouped, files: [{ name: "page.html", role: "html", text: motionPage }, { name: "copy.html", role: "html", text: motionPage }] });
+check("transform written", both.files.every((file) => file.text.includes("translateX(1.25px)") && file.text.includes("translate(6px,-1px)") && /scale\(\.?50\)/.test(file.text)), both.files[0].text.match(/scale\([^)]+\)/)?.[0]);
+check("duplicate file updated", both.files[0].text === both.files[1].text && both.files[1].changed);
+const voice = TunerCore.analyzeItem({
+  id: "sipplay-voice-input-wave",
+  name: "语音",
+  files: [{ name: "voice.html", role: "html", text: "<!doctype html><script>function frame(){const local=.04+.35*noise; const contour=.19; const presence=.35; const strength=.36*this.smoothedLevel; this.time+=dt*this.speed; requestAnimationFrame(this.frame)}</script>" }],
+});
+check("voice limited", voice.coverage.level === "limited" && voice.coverage.title === "仅限制可改" && voice.params.some((item) => item.key === "local" && item.unit === "unitless"));
+const relic = TunerCore.analyzeItem({ id: "sipplay-relic-journey", name: "外壳", files: [{ name: "relic.html", role: "html", text: "<!doctype html><iframe srcdoc=\"" + "x".repeat(20) + "\"></iframe>" }] });
+check("relic unsupported", relic.coverage.level === "unsupported" && relic.coverage.title === "暂不支持" && relic.layers.length === 0 && relic.states.length === 0);
+
+console.log("preview states");
+const toggle = TunerCore.analyzeItem({
+  id: "toggle",
+  name: "图钉",
+  files: [{ name: "pin.js", role: "script", text: "const tag='sipplay-pin-toggle'; class Pin extends HTMLElement { static observedAttributes=['active','duration','label']; get active(){return this.hasAttribute('active')} attributeChangedCallback(){this.apply(false)} apply(){} } customElements.define(tag, Pin);" }],
+});
+const toggleOn = toggle.states.find((item) => item.title === "开/关");
+check("toggle on off", toggleOn && toggleOn.options.map((item) => item.label).join("/") === "关/开" && toggleOn.apply.map.off === "__remove__" && toggleOn.apply.selector === "sipplay-pin-toggle");
+const clickItem = TunerCore.analyzeItem({
+  id: "arrow",
+  name: "箭头",
+  files: [{ name: "arrow.html", role: "html", text: "<button class='icon'></button><script>for(const button of document.querySelectorAll('button.icon')){button.addEventListener('click',change)} function change(){target=target?0:1}</script>" }],
+});
+check("click state", clickItem.states.some((item) => item.title === "点击" && item.apply.selector === "button.icon"));
+const claim = TunerCore.analyzeItem({
+  id: "paid",
+  name: "奖励",
+  files: [{ name: "paid.html", role: "html", text: "<button id='reward'></button><button id='reset'></button><script>function claim(){return true} controller.claim=claim; get('reward').addEventListener('click',()=>controller.claim());</script>" }],
+});
+const claimState = claim.states.find((item) => item.title === "领取");
+check("claim and reset", claimState && claimState.options.map((item) => item.label).join("/") === "领取/重置");
+const autoplay = TunerCore.analyzeItem({
+  id: "loop",
+  name: "循环",
+  files: [{ name: "loop.html", role: "html", text: "<style>@keyframes spin{to{transform:rotate(1turn)}} .box{animation:spin 2s infinite}</style><div class='box'></div>" }],
+});
+check("autoplay only", autoplay.states.length === 0 && autoplay.stateSummary.title === "仅自动播放");
+const valued = TunerCore.analyzeItem({
+  id: "plus",
+  name: "加号",
+  files: [{ name: "plus.js", role: "script", text: "const tag='sipplay-plus-arrow-toggle'; const labels={add:'加号',disabled:'不可发送',ready:'可发送'}; class Plus extends HTMLElement { static observedAttributes=['value','duration']; get value(){return this.getAttribute('value')} attributeChangedCallback(){} } customElements.define(tag, Plus);" }],
+});
+check("value states", valued.states.some((item) => item.title === "状态" && item.options.map((option) => option.label).join("/") === "加号/不可发送/可发送"));
+const preview = TunerCore.applyPreview({ analysis: toggle, tag: "sipplay-pin-toggle", selectedLayerID: "" });
+check("preview state hook", preview.includes("__tunerApplyState") && preview.includes("sipplay-pin-toggle") && preview.includes("__remove__"));
+check("state does not edit source", TunerCore.applyEdits({ analysis: toggle, files: [{ name: "pin.js", role: "script", text: "const tag='sipplay-pin-toggle'; class Pin extends HTMLElement { static observedAttributes=['active','duration','label']; get active(){return this.hasAttribute('active')} attributeChangedCallback(){this.apply(false)} apply(){} } customElements.define(tag, Pin);" }] }).files[0].changed === false);
+if (live && fs.existsSync(path.join(research, "paid.html"))) {
+  const paidLive = TunerCore.analyzeItem({ id: "sipplay-paid-reward", name: "付费", files: [{ name: "paid.html", role: "html", text: read("paid.html") }] });
+  check("live claim", paidLive.states.some((item) => item.title === "领取" && item.options.some((option) => option.label === "领取")));
+  const cheersLiveStates = TunerCore.analyzeItem({ id: "sipplay-cheers-popup", name: "碰杯", files: [{ name: "cheers.html", role: "html", text: read("cheers.html") }] });
+  check("live cheers states", cheersLiveStates.states.some((item) => item.options.some((option) => option.label === "重播") && item.options.some((option) => option.label === "关闭")));
+  const relicLive = TunerCore.analyzeItem({ id: "sipplay-relic-journey", name: "relic", files: [{ name: "relic.html", role: "html", text: read("relic.html") }] });
+  check("live relic no states", relicLive.states.length === 0);
+}
+
+console.log("timeline");
+function keyframe(analysis, section, labelPart) {
+  const track = analysis.timeline.tracks.find((item) => item.label === section);
+  if (!track) return null;
+  for (const property of track.properties) {
+    const frame = property.keyframes.find((item) => String(item.label).includes(labelPart));
+    if (frame) return frame;
+  }
+  return null;
+}
+const v2Timeline = TunerCore.analyzeItem({
+  id: "nudge-v2",
+  name: "箭头",
+  motionVersion: "v2",
+  files: [{ name: "image-arrow.html", role: "html", text: "<style>.box{animation:nudge 1s 1.1s both}@keyframes nudge{0%{transform:translateX(0)}18%{transform:translateX(4px)}51%{transform:translateX(-2px)}100%{transform:translateX(0)}}</style><div class='box'></div>" }],
+});
+const nudgeTrack = v2Timeline.timeline.tracks.find((item) => item.label === "nudge");
+const nudgeMid = keyframe(v2Timeline, "nudge", "18%");
+const nudgeLate = keyframe(v2Timeline, "nudge", "51%");
+check("v2 delay range", nudgeTrack && nudgeTrack.rangeKnown && Math.abs(nudgeTrack.start - 1.1) < 0.001 && Math.abs(nudgeTrack.end - 2.1) < 0.001, JSON.stringify(nudgeTrack && { start: nudgeTrack.start, end: nudgeTrack.end, note: nudgeTrack.note }));
+check("v2 multi keyframe times", nudgeMid && nudgeLate && Math.abs(nudgeMid.time - 1.28) < 0.001 && Math.abs(nudgeLate.time - (1.1 + 0.51)) < 0.001, JSON.stringify({ mid: nudgeMid && nudgeMid.time, late: nudgeLate && nudgeLate.time }));
+check("v2 seek css", v2Timeline.timeline.seek === "css" && v2Timeline.timeline.duration === 2.1);
+const v2Duration = v2Timeline.params.find((item) => item.group === "duration" && item.section === "nudge");
+if (v2Duration) v2Duration.value = 2;
+const rebuilt = TunerCore.rebuildTimeline({ params: v2Timeline.params, links: v2Timeline.timelineLinks, seek: v2Timeline.timeline.seek, seekNote: "" });
+const rebuiltTrack = rebuilt.tracks.find((item) => item.label === "nudge");
+const rebuiltMid = rebuiltTrack && rebuiltTrack.properties.flatMap((item) => item.keyframes).find((item) => item.label.includes("18%"));
+check("rebuild after duration edit", v2Duration && rebuiltTrack && Math.abs(rebuiltTrack.end - 3.1) < 0.001 && rebuiltMid && Math.abs(rebuiltMid.time - (1.1 + 0.36)) < 0.001, JSON.stringify({ end: rebuiltTrack && rebuiltTrack.end, time: rebuiltMid && rebuiltMid.time }));
+
+const v1Timeline = TunerCore.analyzeItem({
+  id: "home-v1",
+  name: "首页",
+  motionVersion: "v1",
+  files: [{ name: "home.js", role: "script", text: "class Home extends HTMLElement { static observedAttributes=['duration','active']; get duration(){return Number(this.getAttribute('duration'))||0.56} apply(){const d=this.duration; animate(target,{times:[0,0.13,0.43,0.77,1], scale: on ? [null, 0.97, 1, 1, 1] : 1}); animate(target,{times:[0,0.4,1], scale:[1, 0.2 * d, 1]}); } } customElements.define('sipplay-home', Home);" }],
+});
+const whole = v1Timeline.timeline.tracks.find((item) => item.label === "整体");
+const house = v1Timeline.timeline.tracks.find((item) => item.label !== "整体" && item.properties.some((item) => item.keyframes.some((frame) => frame.time == null)));
+check("v1 duration bar", whole && whole.rangeKnown && Math.abs(whole.end - 0.56) < 0.001, JSON.stringify(whole && { start: whole.start, end: whole.end }));
+check("v1 ratio stays unknown", house && house.rangeKnown === false && house.note === "区间未知" && house.properties.some((item) => item.keyframes.some((frame) => frame.time == null)), JSON.stringify(v1Timeline.timeline.tracks.map((item) => ({ label: item.label, known: item.rangeKnown, note: item.note, times: item.properties.flatMap((property) => property.keyframes.map((frame) => frame.time)) }))));
+check("v1 seek motion", v1Timeline.timeline.seek === "motion");
+
+const v3Timeline = TunerCore.analyzeItem({
+  id: "auto-v3",
+  name: "引导",
+  motionVersion: "v3",
+  files: [{ name: "auto.html", role: "html", text: "<style>:root{--guide-duration:5.6s}.thumb{animation:thumb-on var(--guide-duration) infinite both}@keyframes thumb-on{0%{opacity:0}40%{opacity:1}100%{opacity:1}}</style><div class='thumb'></div>" }],
+});
+const thumb = v3Timeline.timeline.tracks.find((item) => item.label === "thumb-on");
+const thumbFrame = keyframe(v3Timeline, "thumb-on", "40%");
+check("v3 var duration and loop", thumb && thumb.rangeKnown && thumb.loop && Math.abs(thumb.end - 5.6) < 0.001, JSON.stringify(thumb && { end: thumb.end, loop: thumb.loop, note: thumb.note }));
+check("v3 keyframe from var", thumbFrame && Math.abs(thumbFrame.time - 2.24) < 0.001, JSON.stringify(thumbFrame));
+check("v3 seek css", v3Timeline.timeline.seek === "css" && v3Timeline.timeline.duration === 5.6);
+
+const rafOnly = TunerCore.analyzeItem({
+  id: "ice",
+  name: "冰球",
+  files: [{ name: "ice.html", role: "html", text: "<script>class Ice extends HTMLElement { frame(){const omega=20; requestAnimationFrame(this.frame)} } customElements.define('sipplay-ice', Ice);</script>" }],
+});
+check("raf seek unsupported", rafOnly.timeline.seek === "none" && rafOnly.timeline.seekNote === "仅可预览播放，不支持定位");
+
+if (live && fs.existsSync(path.join(research, "image-arrow.html"))) {
+  const arrowLive = TunerCore.analyzeItem({ id: "sipplay-image-arrow", name: "箭头", motionVersion: "v2", files: [{ name: "image-arrow.html", role: "html", text: read("image-arrow.html") }] });
+  const liveNudge = arrowLive.timeline.tracks.find((item) => item.label === "nudge");
+  const liveMid = keyframe(arrowLive, "nudge", "18%");
+  check("live v2 nudge", liveNudge && liveNudge.rangeKnown && Math.abs(liveNudge.end - 0.58) < 0.001 && liveMid && Math.abs(liveMid.time - 0.58 * 0.18) < 0.001, JSON.stringify({ end: liveNudge && liveNudge.end, time: liveMid && liveMid.time, seek: arrowLive.timeline.seek }));
+}
+if (live && fs.existsSync(path.join(research, "home.js"))) {
+  const homeLive = TunerCore.analyzeItem({ id: "sipplay-home-settle-toggle", name: "首页", motionVersion: "v1", files: [{ name: "home.js", role: "script", text: read("home.js") }] });
+  const homeWhole = homeLive.timeline.tracks.find((item) => item.label === "整体");
+  const homeHouse = homeLive.timeline.tracks.find((item) => item.label === "房屋");
+  check("live v1 home", homeWhole && Math.abs(homeWhole.end - 0.56) < 0.001 && homeHouse && homeHouse.rangeKnown === false && homeHouse.note === "区间未知", JSON.stringify({ whole: homeWhole && homeWhole.end, house: homeHouse && homeHouse.note, seek: homeLive.timeline.seek }));
+}
+if (live && fs.existsSync(path.join(research, "auto.html"))) {
+  const autoLive = TunerCore.analyzeItem({ id: "sipplay-auto-photos", name: "Auto", motionVersion: "v3", files: [{ name: "auto.html", role: "html", text: read("auto.html") }] });
+  check("live v3 auto", autoLive.timeline.seek === "css" && autoLive.timeline.duration >= 5.6, String(autoLive.timeline.duration));
+}
+if (live && fs.existsSync(path.join(research, "ice.html"))) {
+  const iceLive = TunerCore.analyzeItem({ id: "sipplay-ice-hockey-button-lite", name: "ice", files: [{ name: "ice.html", role: "html", text: read("ice.html") }] });
+  check("live ice unsupported seek", iceLive.timeline.seek === "none" && iceLive.timeline.seekNote === "仅可预览播放，不支持定位");
+}
+if (live && fs.existsSync(path.join(research, "cheers.html"))) {
+  const cheersLive = TunerCore.analyzeItem({ id: "sipplay-cheers-popup", name: "碰杯", motionVersion: "v2", files: [{ name: "cheers.html", role: "html", text: read("cheers.html") }] });
+  const cup = keyframe(cheersLive, "左杯", "offset 0.22");
+  check("live cheers offset", cheersLive.timeline.seek === "waapi" && cup && Math.abs(cup.time - 3.9 * 0.22) < 0.02, JSON.stringify(cup && { time: cup.time, seek: cheersLive.timeline.seek }));
+}
 
 console.log(failed ? "\n" + failed + " failed" : "\nall passed");
 process.exit(failed ? 1 : 0);

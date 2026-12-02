@@ -29,6 +29,15 @@ final class TunerEngine {
         try decode(Analysis.self, method: "analyzeItemJSON", request)
     }
 
+    func rebuildTimeline(_ analysis: Analysis) throws -> MotionTimeline {
+        try decode(MotionTimeline.self, method: "rebuildTimelineJSON", TimelineRebuildRequest(
+            params: analysis.params,
+            links: analysis.timelineLinks,
+            seek: analysis.timeline.seek,
+            seekNote: analysis.timeline.seekNote
+        ))
+    }
+
     func applyEdits(_ request: EditRequest) throws -> EditResult {
         try decode(EditResult.self, method: "applyEditsJSON", request)
     }
@@ -55,8 +64,8 @@ final class TunerEngine {
         try decode([RemoteRef].self, method: "collectReferencesJSON", TextBlob(text: text))
     }
 
-    func previewScript(_ analysis: Analysis, tag: String) throws -> String {
-        try decode(String.self, method: "applyPreviewJSON", PreviewRequest(analysis: analysis, tag: tag))
+    func previewScript(_ analysis: Analysis, tag: String, selectedLayerID: String) throws -> String {
+        try decode(String.self, method: "applyPreviewJSON", PreviewRequest(analysis: analysis, tag: tag, selectedLayerID: selectedLayerID))
     }
 
     private func decode<T: Decodable, Input: Encodable>(_ type: T.Type, method: String, _ input: Input) throws -> T {
