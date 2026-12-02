@@ -532,7 +532,7 @@ const valued = TunerCore.analyzeItem({
 });
 check("value states", valued.states.some((item) => item.title === "状态" && item.options.map((option) => option.label).join("/") === "加号/不可发送/可发送"));
 const preview = TunerCore.applyPreview({ analysis: toggle, tag: "sipplay-pin-toggle", selectedLayerID: "" });
-check("preview state hook", preview.includes("__tunerApplyState") && preview.includes("sipplay-pin-toggle") && preview.includes("__remove__"));
+check("preview state hook", preview.includes("__tunerApplyState") && preview.includes("__tunerPendingState") && preview.includes("sipplay-pin-toggle") && preview.includes("__remove__"));
 check("state does not edit source", TunerCore.applyEdits({ analysis: toggle, files: [{ name: "pin.js", role: "script", text: "const tag='sipplay-pin-toggle'; class Pin extends HTMLElement { static observedAttributes=['active','duration','label']; get active(){return this.hasAttribute('active')} attributeChangedCallback(){this.apply(false)} apply(){} } customElements.define(tag, Pin);" }] }).files[0].changed === false);
 if (live && fs.existsSync(path.join(research, "paid.html"))) {
   const paidLive = TunerCore.analyzeItem({ id: "sipplay-paid-reward", name: "付费", files: [{ name: "paid.html", role: "html", text: read("paid.html") }] });
@@ -595,6 +595,14 @@ const thumbFrame = keyframe(v3Timeline, "thumb-on", "40%");
 check("v3 var duration and loop", thumb && thumb.rangeKnown && thumb.loop && Math.abs(thumb.end - 5.6) < 0.001, JSON.stringify(thumb && { end: thumb.end, loop: thumb.loop, note: thumb.note }));
 check("v3 keyframe from var", thumbFrame && Math.abs(thumbFrame.time - 2.24) < 0.001, JSON.stringify(thumbFrame));
 check("v3 seek css", v3Timeline.timeline.seek === "css" && v3Timeline.timeline.duration === 5.6);
+const multiLoop = TunerCore.analyzeItem({
+  id: "multi-loop",
+  name: "双动画",
+  files: [{ name: "box.html", role: "html", text: "<style>.box{animation:nudge 1s 1.1s both, plane-flight 2s infinite}@keyframes nudge{to{transform:translateX(1px)}}@keyframes plane-flight{to{opacity:0}}</style><div class='box'></div>" }],
+});
+const nudgeLoop = multiLoop.timeline.tracks.find((item) => item.label === "nudge");
+const planeLoop = multiLoop.timeline.tracks.find((item) => item.label === "plane-flight");
+check("infinite stays on that animation", nudgeLoop && nudgeLoop.loop === false && planeLoop && planeLoop.loop === true, JSON.stringify(multiLoop.timelineLinks));
 
 const rafOnly = TunerCore.analyzeItem({
   id: "ice",
@@ -628,6 +636,181 @@ if (live && fs.existsSync(path.join(research, "cheers.html"))) {
   const cup = keyframe(cheersLive, "左杯", "offset 0.22");
   check("live cheers offset", cheersLive.timeline.seek === "waapi" && cup && Math.abs(cup.time - 3.9 * 0.22) < 0.02, JSON.stringify(cup && { time: cup.time, seek: cheersLive.timeline.seek }));
 }
+
+console.log("duration links, keyframe drag, layer classes");
+const linked = TunerCore.analyzeItem({
+  id: "linked",
+  name: "加号",
+  files: [{ name: "plus.js", role: "script", text: "class Plus extends HTMLElement { static observedAttributes=['duration','value']; get duration(){return Math.min(1.2, Math.max(.2, Number(this.getAttribute('duration')) || .36));} apply(){ const d = this.duration; for (const key of ['shape','inkOpacity','readyAmount']) { animate(this[key], 1, { duration: key === 'shape' ? d : d * .7, delay: key === 'inkOpacity' ? d * .15 : 0 }); } } } customElements.define('sipplay-plus', Plus);" }],
+});
+const linkedMain = linked.params.find((item) => item.key === "duration" && item.role === "attribute");
+const shapeLink = linked.timelineLinks.derived.find((item) => item.section === "shape" && item.kind === "duration");
+const inkLink = linked.timelineLinks.derived.find((item) => item.section === "inkOpacity" && item.kind === "duration");
+const readyLink = linked.timelineLinks.derived.find((item) => item.section === "readyAmount" && item.kind === "duration");
+const inkDelay = linked.timelineLinks.derived.find((item) => item.section === "inkOpacity" && item.kind === "delay");
+check("main duration stays the attribute", linkedMain && linkedMain.value === 0.36 && linkedMain.unit === "s");
+check("shape follows the whole main duration", shapeLink && shapeLink.factor === 1 && shapeLink.mainKey === "duration");
+check("other keys follow 0.7", inkLink && inkLink.factor === 0.7 && readyLink && readyLink.factor === 0.7, JSON.stringify(linked.timelineLinks.derived));
+check("conditional delay is shown, not invented as its own literal", inkDelay && Math.abs(inkDelay.factor - 0.15) < 1e-9);
+check("expression is not rewritten", TunerCore.applyEdits({ analysis: linked, files: [{ name: "plus.js", role: "script", text: "duration: key === 'shape' ? d : d * .7" }] }).files[0].text.includes("d * .7"));
+const shapeTrack = linked.timeline.tracks.find((item) => item.label === "shape");
+const inkTrack = linked.timeline.tracks.find((item) => item.label === "inkOpacity");
+check("linked tracks use the main seconds", shapeTrack && Math.abs(shapeTrack.end - 0.36) < 0.001 && inkTrack && Math.abs(inkTrack.end - 0.36 * 0.7) < 0.001, JSON.stringify({ shape: shapeTrack && shapeTrack.end, ink: inkTrack && inkTrack.end }));
+const linkedTotal = TunerCore.totalDurationWrite({ analysis: linked });
+check("total duration writes the linked main", linkedTotal.editable && linkedTotal.code === "ok" && linkedTotal.key === "duration" && linkedTotal.role === "attribute", JSON.stringify(linkedTotal));
+if (linkedMain) linkedMain.value = 0.5;
+const linkedRebuilt = TunerCore.rebuildTimeline({ params: linked.params, links: linked.timelineLinks, seek: "none", seekNote: "" });
+const shapeMoved = linkedRebuilt.tracks.find((item) => item.label === "shape");
+const inkMoved = linkedRebuilt.tracks.find((item) => item.label === "inkOpacity");
+check("changing main duration updates derived tracks", shapeMoved && Math.abs(shapeMoved.end - 0.5) < 0.001 && inkMoved && Math.abs(inkMoved.end - 0.35) < 0.001, JSON.stringify({ shape: shapeMoved && shapeMoved.end, ink: inkMoved && inkMoved.end }));
+
+const bridged = TunerCore.analyzeItem({
+  id: "plane",
+  name: "纸飞机",
+  files: [{ name: "plane.js", role: "script", text: "class Plane extends HTMLElement { static observedAttributes=['duration']; constructor(){this.attachShadow({mode:'open'}).innerHTML='<style>.playing svg{animation:plane-flight var(--duration) both}@keyframes plane-flight{0%{transform:translate(0,0) scale(1);opacity:1}15%{transform:translate(-1.1px,1.1px) scale(.94);opacity:1}40%{transform:translate(18px,-18px) scale(.86);opacity:0}}</style><svg></svg>';} sync(){this.style.setProperty('--duration', \"${Math.max(.35,Math.min(2,Number(this.getAttribute('duration')) || .76))}s\");} } customElements.define('sipplay-paper-plane', Plane);" }],
+});
+const flight = bridged.timelineLinks.derived.find((item) => item.section === "plane-flight");
+const flightTrack = bridged.timeline.tracks.find((item) => item.label === "plane-flight");
+const flightScale = bridged.params.find((item) => item.section === "plane-flight" && item.label.includes("缩放") && item.value === 0.94);
+const flightMove = bridged.params.find((item) => item.section === "plane-flight" && item.label.includes("位移 x") && item.value === -1.1);
+const flightOpacity = bridged.params.find((item) => item.section === "plane-flight" && item.label.includes("不透明度") && item.value === 0);
+check("css var duration follows the attribute", flight && flight.factor === 1 && flight.mainRole === "attribute" && flightTrack && Math.abs(flightTrack.end - 0.76) < 0.001, JSON.stringify({ flight, end: flightTrack && flightTrack.end }));
+check("keyframe scale rotate translate opacity stay numeric", flightScale && flightScale.unit === "unitless" && flightMove && flightMove.unit === "px" && flightOpacity && flightOpacity.unit === "unitless");
+const starOnly = TunerCore.analyzeItem({
+  id: "icons",
+  name: "图标",
+  files: [{ name: "icons.js", role: "script", text: "const items=[{label:\"首页\", duration:0.56},{label:\"聊天\", duration:0.64}];" }],
+});
+check("independent durations are not linked", starOnly.timelineLinks.derived.length === 0, JSON.stringify(starOnly.timelineLinks.derived));
+
+const dragSource = "<style>.box{animation:nudge 1s both}@keyframes nudge{0%{transform:translateX(0)}18%{transform:translateX(4px)}100%{transform:translateX(0)}}</style><div class='box'></div>";
+const dragItem = TunerCore.analyzeItem({ id: "drag", name: "拖动", files: [{ name: "drag.html", role: "html", text: dragSource }] });
+const dragFrame = keyframe(dragItem, "nudge", "18%");
+const dragged = TunerCore.retargetKeyframe({ params: dragItem.params, links: dragItem.timelineLinks, paramId: dragFrame.paramId, time: 0.5 });
+const draggedSegment = dragged.params.find((item) => item.group === "segment" && item.section === "nudge" && Math.abs(item.value - 50) < 0.001);
+const draggedMarker = dragged.params.find((item) => item.key + "\u001f" + item.role === dragFrame.paramId);
+check("drag moves the percent stop", dragged.moved && draggedSegment && draggedMarker && draggedMarker.marker && Math.abs(draggedMarker.marker.value - 50) < 0.001, JSON.stringify({ moved: dragged.moved, reason: dragged.reason, segment: draggedSegment && draggedSegment.value, marker: draggedMarker && draggedMarker.marker }));
+const draggedWrite = TunerCore.applyEdits({ analysis: Object.assign({}, dragItem, { params: dragged.params }), files: [{ name: "drag.html", role: "html", text: dragSource }] });
+check("drag writes the percent", draggedWrite.files[0].text.includes("50%") && !draggedWrite.files[0].text.includes("18%"), draggedWrite.files[0].text.match(/keyframes nudge\{[^}]+\}/)?.[0]);
+const refused = TunerCore.retargetKeyframe({ params: dragItem.params, links: dragItem.timelineLinks, paramId: "missing\u001ftransform", time: 0.2 });
+check("drag without a stop does not invent one", refused.moved === false && /不会写回|没有/.test(refused.reason));
+
+const classed = TunerCore.analyzeItem({
+  id: "classed",
+  name: "图层",
+  files: [{ name: "layer.html", role: "html", text: "<style>\n.card{top:8px}\n</style><div id='gem' class='card'></div><script>animate(this.house,{scale:[1,0.5]},{times:[0,1]})</script><div id='house'></div>" }],
+});
+const gemLayer = classed.layers.find((item) => item.selector.includes("#gem"));
+const houseScale = classed.params.find((item) => item.group === "transform" && item.label.includes("缩放"));
+check("id keeps its class in the selector", gemLayer && gemLayer.selector === "#gem.card" && gemLayer.y === 8, JSON.stringify(gemLayer && { selector: gemLayer.selector, y: gemLayer.y }));
+check("script target is cited for the layer", houseScale && houseScale.source.includes("#house") && houseScale.source.includes(".house"), houseScale && houseScale.source);
+
+const bridgedTotal = TunerCore.totalDurationWrite({ analysis: bridged });
+check("total duration writes the bridged main", bridgedTotal.editable && bridgedTotal.key === "duration", JSON.stringify(bridgedTotal));
+const independentTotal = TunerCore.totalDurationWrite({ analysis: starOnly });
+check("total duration stays read-only without a main", independentTotal.editable === false && independentTotal.code === "none", JSON.stringify(independentTotal));
+const longer = TunerCore.analyzeItem({
+  id: "longer",
+  name: "更长",
+  files: [
+    { name: "mix.js", role: "script", text: "class M extends HTMLElement { static observedAttributes=['duration']; sync(){ this.style.setProperty('--duration', \"${Number(this.getAttribute('duration')) || 0.48}s\"); } } customElements.define('m', M);" },
+    { name: "mix.css", role: "style", text: ".star{animation:star-anim 2.35s infinite}.gift{animation:gift-pop var(--duration) both}@keyframes star-anim{to{opacity:0}}@keyframes gift-pop{to{opacity:1}}" },
+  ],
+});
+const longerTotal = TunerCore.totalDurationWrite({ analysis: longer });
+check("cross-file var still follows the attribute", longer.timelineLinks.derived.some((item) => item.section === "gift-pop" && item.factor === 1));
+check("total duration stays read-only when a longer track exists", longerTotal.editable === false && longerTotal.code === "mismatch", JSON.stringify({ total: longer.timeline.duration, code: longerTotal.code }));
+const guide = TunerCore.analyzeItem({
+  id: "guide",
+  name: "引导",
+  files: [{ name: "auto.html", role: "html", text: "<style>:root{--guide-duration:5.6s}.thumb{animation:thumb-on var(--guide-duration) both}@keyframes thumb-on{to{opacity:1}}</style><div class='thumb'></div>" }],
+});
+const guideTotal = TunerCore.totalDurationWrite({ analysis: guide });
+check("total duration writes the css variable that drives the timeline", guideTotal.editable && guideTotal.key === "--guide-duration" && guideTotal.role === "css-var", JSON.stringify(guideTotal));
+const infiniteOnly = TunerCore.analyzeItem({
+  id: "spin",
+  name: "旋转",
+  files: [{ name: "spin.html", role: "html", text: "<style>.box{animation:spin 2s infinite}@keyframes spin{to{transform:rotate(1turn)}}</style><div class='box'></div>" }],
+});
+check("infinite is not a loop attribute", !infiniteOnly.params.some((item) => item.key === "loop" || item.key === "repeat") && infiniteOnly.timeline.tracks.some((item) => item.loop));
+const repeatSource = "<m-el repeat=\"2\"></m-el><script>class M extends HTMLElement { static observedAttributes=['repeat']; get repeat(){ return Number(this.getAttribute('repeat')) || 2 } } customElements.define('m-el', M);</script>";
+const repeatItem = TunerCore.analyzeItem({ id: "repeat", name: "重复", files: [{ name: "repeat.html", role: "html", text: repeatSource }] });
+const repeatParam = repeatItem.params.find((item) => item.key === "repeat" && item.role === "attribute");
+check("repeat attribute is a writable number", repeatParam && repeatParam.value === 2 && repeatParam.bindings.length > 0, JSON.stringify(repeatParam && { value: repeatParam.value, bindings: repeatParam.bindings.length }));
+if (repeatParam) repeatParam.value = 4;
+const repeatWritten = TunerCore.applyEdits({ analysis: repeatItem, files: [{ name: "repeat.html", role: "html", text: repeatSource }] });
+check("repeat attribute writes back", repeatWritten.files[0].text.includes("repeat=\"4\"") && !repeatWritten.files[0].text.includes("repeat=\"2\""));
+const loopSource = "<m-el loop=\"0\"></m-el><script>class M extends HTMLElement { static observedAttributes=['loop']; get loop(){ return this.getAttribute('loop') === '1' ? 1 : 0 } }</script>";
+const loopItem = TunerCore.analyzeItem({ id: "loop-attr", name: "循环属性", files: [{ name: "loop.html", role: "html", text: loopSource }] });
+const loopParam = loopItem.params.find((item) => item.key === "loop" && item.role === "attribute");
+check("boolean loop attribute is writable", loopParam && loopParam.value === 0, JSON.stringify(loopParam && { value: loopParam.value }));
+
+console.log("number catalog");
+const numbering = JSON.parse(fs.readFileSync(path.join(root, "MotionTuner", "catalog.json"), "utf8"));
+const uniqueNumbers = new Set(numbering.entries.filter((entry) => !entry.alias_of).map((entry) => entry.number));
+check("frozen entry count", numbering.entries.length === 229, String(numbering.entries.length));
+check("unique non-alias numbers", uniqueNumbers.size === 228, String(uniqueNumbers.size));
+check("alias reuses L1-19", numbering.entries.some((entry) => entry.id === "image-sip-dark.json" && entry.alias_of === "L1-19" && entry.number === "L1-19"));
+check("editable only official web", numbering.entries.filter((entry) => entry.editable_in_tuner).length === 58);
+
+const numbered = TunerCore.applyNumberCatalog({
+  index: {
+    site: "https://a1m0nd-bao.github.io/loci-motion-preview/",
+    groups: [
+      { id: "web-v1", title: "Web v1", detail: "组件目录", items: [
+        { id: "sipplay-billing-tabs", name: "站点名称", group: "web-v1", motionVersion: "v1", category: "导航", description: "", controls: [{ attribute: "duration", label: "时长", value: 0.4, unit: "s" }], remoteDir: "web-components/", files: [{ path: "billing.js", role: "script", primary: true }] },
+        { id: "sipplay-image-sip-loading", name: "生图流光吸饮", group: "web-v1", motionVersion: "v1", category: "", description: "", controls: [], remoteDir: "web-components/", files: [{ path: "image-sip.js", role: "script" }] },
+        { id: "not-in-catalog", name: "未编号", group: "web-v1", motionVersion: "v1", category: "自定义", description: "", controls: [], remoteDir: "web-components/", files: [{ path: "extra.js", role: "script" }] },
+      ] },
+      { id: "web-v2", title: "Web v2", detail: "v2", items: [
+        { id: "sipplay-reward-ticket-pumpkin", name: "奖励票券 · 红金南瓜弹跳", group: "web-v2", motionVersion: "v2", category: "奖励", description: "", controls: [], remoteDir: "releases/v2/", files: [{ path: "reward-ticket-pumpkin/index.html", role: "html", primary: true }] },
+        { id: "sipplay-prop-spotlight", name: "选中道具聚光高亮", group: "web-v2", motionVersion: "v2", category: "", description: "", controls: [], remoteDir: "releases/v2/", files: [{ path: "prop-spotlight/index.html", role: "html" }] },
+      ] },
+      { id: "web-v3", title: "Web v3", detail: "v3", items: [
+        { id: "sipplay-auto-photos", name: "Auto Photos", group: "web-v3", motionVersion: "v3", category: "", description: "", controls: [], remoteDir: "releases/v3/", files: [{ path: "auto/index.html", role: "html" }] },
+      ] },
+      { id: "motion", title: "Motion 示例", detail: "motion", items: [
+        { id: "motion-js-spring", name: "弹簧切换", group: "motion", motionVersion: "motion", category: "弹簧", description: "", controls: [], remoteDir: "motion/", files: [] },
+      ] },
+    ],
+  },
+  catalogJSON: JSON.stringify(numbering),
+});
+const flat = numbered.groups.flatMap((group) => group.items.map((item) => Object.assign({ group: group.id }, item)));
+const findNumbered = (id, group) => flat.find((item) => item.id === id && item.group === group);
+const pumpkin = findNumbered("sipplay-reward-ticket-pumpkin", "web-v2");
+check("W2-21 number and title", pumpkin && pumpkin.catalogNumber === "W2-21" && pumpkin.catalogTitle === "奖励票券 · 红金南瓜弹跳" && pumpkin.lookupOnly === false, JSON.stringify(pumpkin && { catalogNumber: pumpkin.catalogNumber, catalogTitle: pumpkin.catalogTitle, lookupOnly: pumpkin.lookupOnly }));
+check("W2-21 keeps files", pumpkin && pumpkin.files[0].path === "reward-ticket-pumpkin/index.html");
+const billing = findNumbered("sipplay-billing-tabs", "web-v1");
+check("W1-01 stays editable", billing && billing.catalogNumber === "W1-01" && billing.lookupOnly === false && billing.controls[0].value === 0.4 && billing.files[0].path === "billing.js");
+const sipWeb = findNumbered("sipplay-image-sip-loading", "web-v1");
+const sipLottie = findNumbered("sipplay-image-sip-loading", "lottie-v1");
+check("shared id keeps web number", sipWeb && sipWeb.catalogNumber === "W1-02" && sipWeb.lookupOnly === false);
+check("shared id lottie is lookup", sipLottie && sipLottie.catalogNumber === "L1-19" && sipLottie.lookupOnly === true && sipLottie.supportLabel === "暂不支持");
+const retired = findNumbered("sipplay-prop-spotlight", "web-v2");
+check("retired stays in web v2", retired && retired.catalogNumber === "W2-35" && retired.lookupOnly === true && retired.supportLabel === "已下线" && retired.files[0].path.endsWith("index.html"));
+const harvest = findNumbered("sipplay-reward-ticket-harvest", "web-v2");
+check("missing retired row is lookup", harvest && harvest.catalogNumber === "W2-36" && harvest.lookupOnly === true && harvest.supportLabel === "已下线" && harvest.files.length === 0);
+const createdWeb = findNumbered("sipplay-plus-arrow-toggle", "web-v2");
+check("number-only web row is not a document", createdWeb && createdWeb.catalogNumber === "W2-01" && createdWeb.lookupOnly === true && createdWeb.supportLabel === "暂不支持");
+const spring = findNumbered("motion-js-spring", "motion");
+check("motion example stays openable", spring && spring.catalogNumber === "M-01" && spring.lookupOnly === false && !spring.supportLabel);
+const extra = findNumbered("not-in-catalog", "web-v1");
+check("unnumbered tuner item stays openable", extra && !extra.catalogNumber && extra.lookupOnly !== true && extra.files[0].path === "extra.js");
+const alias = findNumbered("image-sip-dark.json", "lottie-product");
+check("alias row", alias && alias.catalogNumber === "L1-19" && alias.aliasOf === "L1-19" && alias.lookupOnly === true && alias.supportLabel === "暂不支持");
+const arrow = findNumbered("arrow_left_breathing_glow.json", "lottie-product");
+check("retired lottie", arrow && arrow.catalogNumber === "L2-57" && arrow.supportLabel === "已下线");
+check("lookup groups", ["lottie-v1", "lottie-prev", "reference", "lottie-product", "video", "gif", "practice"].every((id) => numbered.groups.some((group) => group.id === id)));
+check("group order keeps windows", numbered.groups.map((group) => group.id).join(",").startsWith("web-v1,web-v2,web-v3,lottie-v1"));
+check("motion group remains", numbered.groups.some((group) => group.id === "motion" && group.title === "Motion 示例"));
+check("web titles kept", numbered.groups[0].title === "Web v1" && numbered.groups[0].detail === "组件目录");
+const video = numbered.groups.find((group) => group.id === "video");
+check("video is lookup only", video && video.items.length === 15 && video.items.every((item) => item.lookupOnly === true && item.supportLabel === "暂不支持"));
+check("every catalog entry is listed", flat.filter((item) => item.catalogNumber).length === 229, String(flat.filter((item) => item.catalogNumber).length));
+const webV2 = numbered.groups.find((group) => group.id === "web-v2").items;
+check("numbers sort inside the window", webV2.findIndex((item) => item.catalogNumber === "W2-21") < webV2.findIndex((item) => item.catalogNumber === "W2-35") && webV2.findIndex((item) => item.catalogNumber === "W2-35") < webV2.findIndex((item) => item.catalogNumber === "W2-36"));
+check("search fields", pumpkin.id.includes("pumpkin") && pumpkin.catalogNumber === "W2-21" && pumpkin.catalogTitle.includes("南瓜"));
 
 console.log(failed ? "\n" + failed + " failed" : "\nall passed");
 process.exit(failed ? 1 : 0);

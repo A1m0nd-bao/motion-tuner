@@ -26,11 +26,15 @@ final class AppModel: ObservableObject {
     @Published var focusParamID = ""
     @Published var focusSection = ""
     @Published var focusToken = 0
+    @Published var inspectorTab = "properties"
     @Published var transportToken = 0
     @Published var transportScript = ""
+    @Published var activePreviewStates: [String: String] = [:]
 
     let engine: TunerEngine?
     private let site = URL(string: "https://a1m0nd-bao.github.io/loci-motion-preview/")!
+    // Live numbering file. motion-index.json is the stable URL; catalog-index.json is accepted if that is the name that lands.
+    private static let numberCatalogCandidates = ["motion-index.json", "catalog-index.json"]
     private let workFolderDefaultsKey = "workFolderPath"
     private var previewGeneration = 0
     private var openGeneration = 0
@@ -40,6 +44,10 @@ final class AppModel: ObservableObject {
     private var busyCount = 0
     private var playTimer: Timer?
     private var keyMonitor: Any?
+    private var paramBaselines: [String: ParamValue] = [:]
+    private var layerBaselines: [String: LayerBaseline] = [:]
+    private var lastLookupID: String?
+    private var lastLookupAt = Date.distantPast
     private let timelineHeightKey = "timelineHeight"
     private let libraryOverrideKey = "libraryOverride"
     private let inspectorOverrideKey = "inspectorOverride"
@@ -102,14 +110,29 @@ final class AppModel: ObservableObject {
         beginBusy()
         defer { endBusy() }
         do {
-            let sources = try await Self.downloadCatalogs(from: site)
-            let index = try engine.parseCatalogs(sources)
+            async let sourcesTask = Self.downloadCatalogs(from: site)
+            async let numberingTask = Self.loadNumberCatalog(from: site)
+            let sources = try await sourcesTask
+            let numbering = await numberingTask
+            let parsed = try engine.parseCatalogs(sources)
+            let index: CatalogIndex
+            let numberingNote: String
+            do {
+                index = try engine.applyNumberCatalog(parsed, catalogJSON: numbering.json)
+                numberingNote = numbering.sourceLabel
+            } catch {
+                index = parsed
+                numberingNote = "编号没有叠加上去（\(error.localizedDescription)）"
+            }
             groups = index.groups
             let counts = index.groups.map { "\($0.title) \($0.items.count)" }.joined(separator: " · ")
-            catalogDetail = "已读取线上目录。\(counts)。根目录 manifest.json 不在这里，那是 Lottie / 视频 / GIF。"
+            let numbered = index.groups.flatMap(\.items).filter { ($0.catalogNumber ?? "").isEmpty == false }.count
+            catalogDetail = "已读取线上目录。\(counts)。编号 \(numbered) 条，来自\(numberingNote)。"
             status = catalogDetail
             if let item = selectedItem {
-                if document?.catalogListID == item.listID, document?.dirty == true {
+                if item.isLookupOnly {
+                    status = "目录已更新。\(item.listTitle) \(item.supportLabel ?? "暂不支持")，没有拉取源文件。"
+                } else if document?.catalogListID == item.listID, document?.dirty == true {
                     status = "目录已更新。当前条目还有未存储的修改，没有重新下载。"
                 } else {
                     pendingSelectionID = nil
@@ -141,6 +164,17 @@ final class AppModel: ObservableObject {
 
     func openFromSelection(_ listID: String) {
         guard let item = groups.flatMap(\.items).first(where: { $0.listID == listID }) else { return }
+        if item.isLookupOnly {
+            if selectedListID != listID {
+                selectedListID = listID
+            }
+            if lastLookupID == item.listID, Date().timeIntervalSince(lastLookupAt) < 0.6 {
+                return
+            }
+            let label = (item.supportLabel?.isEmpty == false) ? item.supportLabel! : "暂不支持"
+            status = "\(item.listTitle) \(label)。调参器不解析这条。"
+            return
+        }
         if selectedListID != listID {
             selectedListID = listID
         }
@@ -169,14 +203,46 @@ final class AppModel: ObservableObject {
             errorMessage = "先在左侧选一条 Web 或 Motion 条目。"
             return
         }
+        if item.isLookupOnly {
+            revealLookup(item, force: true)
+            return
+        }
         Task { await self.pull(item) }
     }
 
+    func revealSelectedLookup() {
+        guard let item = selectedItem, item.isLookupOnly else { return }
+        revealLookup(item, force: true)
+    }
+
     func pull(_ item: CatalogItem) async {
+        if item.isLookupOnly {
+            revealLookup(item, force: true)
+            return
+        }
         pendingSelectionID = nil
         selectionTicket += 1
         selectedListID = item.listID
         await openCatalogItem(item, forceDownload: true)
+    }
+
+    func revealLookup(_ item: CatalogItem, force: Bool = false) {
+        if selectedListID != item.listID {
+            selectedListID = item.listID
+        }
+        let now = Date()
+        if !force, lastLookupID == item.listID, now.timeIntervalSince(lastLookupAt) < 0.6 {
+            return
+        }
+        lastLookupID = item.listID
+        lastLookupAt = now
+        let label = (item.supportLabel?.isEmpty == false) ? item.supportLabel! : "暂不支持"
+        guard item.hasPreviewPage, let page = item.previewPage, let url = externalPreviewURL(page) else {
+            status = "\(item.listTitle) \(label)。没有可打开的预览。"
+            return
+        }
+        NSWorkspace.shared.open(url)
+        status = "\(item.listTitle) \(label)。已在浏览器打开预览。"
     }
 
     func chooseWorkFolder() {
@@ -215,11 +281,77 @@ final class AppModel: ObservableObject {
         schedulePreview()
     }
 
-    func selectLayer(_ id: String) {
-        guard var doc = document, doc.selectedLayerID != id else { return }
+    func selectLayer(_ id: String, focusing: Bool = false) {
+        inspectorTab = "properties"
+        guard var doc = document else { return }
         guard doc.analysis.layers.contains(where: { $0.id == id }) else { return }
+        if !focusing {
+            focusParamID = ""
+            focusSection = ""
+            focusToken += 1
+        }
+        guard doc.selectedLayerID != id else { return }
         doc.selectedLayerID = id
         document = doc
+    }
+
+    func clearLayerSelection(keepFocus: Bool = false) {
+        if var doc = document, doc.selectedLayerID != nil {
+            doc.selectedLayerID = nil
+            document = doc
+        }
+        if !keepFocus {
+            focusParamID = ""
+            focusSection = ""
+            focusToken += 1
+        }
+    }
+
+    func paramIsModified(_ param: MotionParam) -> Bool {
+        guard let saved = paramBaselines[param.id] else { return false }
+        return saved != param.value
+    }
+
+    func layerIsModified(_ layer: MotionLayer, field: String) -> Bool {
+        guard let saved = layerBaselines[layer.id] else { return false }
+        switch field {
+        case "x": return saved.x != layer.x
+        case "y": return saved.y != layer.y
+        case "opacity": return saved.opacity != layer.opacity
+        case "width": return saved.width != layer.width
+        case "height": return saved.height != layer.height
+        case "image": return saved.imageSrc != layer.imageSrc
+        default: return false
+        }
+    }
+
+    func resetParam(id: String) {
+        guard let original = paramBaselines[id] else { return }
+        mutate { doc in
+            guard let index = doc.analysis.params.firstIndex(where: { $0.id == id }) else { return }
+            doc.analysis.params[index].value = original
+            doc.dirty = true
+            refreshTimeline(&doc)
+        }
+        schedulePreview()
+    }
+
+    func resetLayerField(id: String, field: String) {
+        guard let saved = layerBaselines[id] else { return }
+        mutate { doc in
+            guard let index = doc.analysis.layers.firstIndex(where: { $0.id == id }) else { return }
+            switch field {
+            case "x": doc.analysis.layers[index].x = saved.x
+            case "y": doc.analysis.layers[index].y = saved.y
+            case "opacity": doc.analysis.layers[index].opacity = saved.opacity
+            case "width": doc.analysis.layers[index].width = saved.width
+            case "height": doc.analysis.layers[index].height = saved.height
+            case "image": doc.analysis.layers[index].imageSrc = saved.imageSrc
+            default: return
+            }
+            doc.dirty = true
+        }
+        schedulePreview()
     }
 
     func setLayerNumber(id: String, field: String, _ number: Double) {
@@ -366,13 +498,19 @@ final class AppModel: ObservableObject {
     }
 
     func focusTimeline(section: String, paramID: String, time: Double?) {
-        if let layer = document?.analysis.layers.first(where: { $0.label == section || $0.id == section }) {
-            selectLayer(layer.id)
-        }
+        inspectorTab = "properties"
         focusSection = section
         focusParamID = paramID
-        focusToken += 1
         if let time { seek(to: time, pause: true) }
+        if let doc = document {
+            let matches = layers(matching: section, in: doc.analysis)
+            if matches.count == 1 {
+                selectLayer(matches[0].id, focusing: true)
+            } else if matches.count == 0 || !matches.contains(where: { $0.id == document?.selectedLayerID }) {
+                clearLayerSelection(keepFocus: true)
+            }
+        }
+        focusToken += 1
     }
 
     func installTransportKeys() {
@@ -385,6 +523,12 @@ final class AppModel: ObservableObject {
                 guard self.document != nil else { return event }
                 let shift = event.modifierFlags.contains(.shift)
                 switch event.keyCode {
+                case 53:
+                    if self.document?.selectedLayerID != nil || !self.focusSection.isEmpty || !self.focusParamID.isEmpty {
+                        self.clearLayerSelection()
+                        return nil
+                    }
+                    return event
                 case 49:
                     self.togglePlayback()
                     return nil
@@ -408,9 +552,37 @@ final class AppModel: ObservableObject {
     }
 
     func applyState(controlID: String, optionID: String) {
+        activePreviewStates[controlID] = optionID
         mutate { doc in
             doc.previewStateToken += 1
             doc.previewStateScript = "window.__tunerApplyState && window.__tunerApplyState(\(jsLiteral(controlID)), \(jsLiteral(optionID)))"
+        }
+    }
+
+    func moveKeyframe(paramID: String, to time: Double, commit: Bool) {
+        guard let engine, document?.analysis.readOnly != true else { return }
+        guard var doc = document else { return }
+        do {
+            let result = try engine.retargetKeyframe(KeyframeMoveRequest(
+                params: doc.analysis.params,
+                links: doc.analysis.timelineLinks,
+                paramId: paramID,
+                time: time
+            ))
+            guard result.moved else {
+                if commit, !result.reason.isEmpty { status = result.reason }
+                return
+            }
+            doc.analysis.params = result.params
+            doc.dirty = true
+            refreshTimeline(&doc)
+            document = doc
+            if commit {
+                status = "关键帧时间已改。存储后写回分段。"
+                schedulePreview()
+            }
+        } catch {
+            if commit { errorMessage = "关键帧没有移动：\(error.localizedDescription)" }
         }
     }
 
@@ -425,6 +597,7 @@ final class AppModel: ObservableObject {
             try write(&doc, to: root, rebind: true)
             doc.dirty = false
             document = doc
+            captureBaselines(doc)
             status = "已存储源文件和 params.json。"
             schedulePreview()
         } catch {
@@ -459,6 +632,7 @@ final class AppModel: ObservableObject {
                 copy.files[index].url = appendingRelative(copy.files[index].relativePath, to: url)
             }
             document = copy
+            captureBaselines(copy)
             status = "已存储到 \(url.path)。"
             schedulePreview()
         } catch {
@@ -555,11 +729,41 @@ final class AppModel: ObservableObject {
     private func adopt(_ document: OpenDocument) {
         stopPlayback()
         playhead = 0
+        activePreviewStates = [:]
         focusParamID = ""
         focusSection = ""
+        inspectorTab = "properties"
+        captureBaselines(document)
         self.document = document
         pushSeek()
         schedulePreview()
+    }
+
+    private struct LayerBaseline {
+        var x: Double?
+        var y: Double?
+        var opacity: Double?
+        var width: Double?
+        var height: Double?
+        var imageSrc: String
+    }
+
+    private func captureBaselines(_ document: OpenDocument) {
+        var params: [String: ParamValue] = [:]
+        for param in document.analysis.params { params[param.id] = param.value }
+        paramBaselines = params
+        var layers: [String: LayerBaseline] = [:]
+        for layer in document.analysis.layers {
+            layers[layer.id] = LayerBaseline(
+                x: layer.x,
+                y: layer.y,
+                opacity: layer.opacity,
+                width: layer.width,
+                height: layer.height,
+                imageSrc: layer.imageSrc
+            )
+        }
+        layerBaselines = layers
     }
 
     private func refreshTimeline(_ doc: inout OpenDocument) {
@@ -660,6 +864,9 @@ final class AppModel: ObservableObject {
     }
 
     private func openCatalogItem(_ item: CatalogItem, forceDownload: Bool) async {
+        if item.isLookupOnly {
+            return
+        }
         guard let engine else { return }
         if !forceDownload {
             if openingListID == item.listID { return }
@@ -1154,6 +1361,48 @@ final class AppModel: ObservableObject {
         }
         guard let address = components.url else { throw TunerError.message("无法拼接 \(relative)") }
         return address
+    }
+
+    private struct NumberCatalogLoad {
+        var json: String
+        var sourceLabel: String
+    }
+
+    private static func loadNumberCatalog(from site: URL) async -> NumberCatalogLoad {
+        for name in numberCatalogCandidates {
+            let url = site.appendingPathComponent(name)
+            if let text = try? await fetchText(url, cacheBust: true), looksLikeNumberCatalog(text) {
+                return NumberCatalogLoad(json: text, sourceLabel: "线上 \(name)")
+            }
+        }
+        if let bundled = bundledNumberCatalog() {
+            return NumberCatalogLoad(json: bundled, sourceLabel: "内置 catalog.json（线上 motion-index.json 还没有）")
+        }
+        return NumberCatalogLoad(json: "{\"entries\":[]}", sourceLabel: "缺失")
+    }
+
+    private static func looksLikeNumberCatalog(_ text: String) -> Bool {
+        guard let data = text.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let entries = object["entries"] as? [[String: Any]],
+              !entries.isEmpty else { return false }
+        return entries.contains { entry in
+            let number = entry["number"] as? String
+            let id = entry["id"] as? String
+            return number?.isEmpty == false && id?.isEmpty == false
+        }
+    }
+
+    private static func bundledNumberCatalog() -> String? {
+        let candidates = [
+            Bundle.main.url(forResource: "catalog", withExtension: "json"),
+            URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("catalog.json"),
+        ]
+        for url in candidates.compactMap({ $0 }) {
+            guard let text = try? String(contentsOf: url, encoding: .utf8), looksLikeNumberCatalog(text) else { continue }
+            return text
+        }
+        return nil
     }
 
     private static func downloadCatalogs(from site: URL) async throws -> CatalogSources {

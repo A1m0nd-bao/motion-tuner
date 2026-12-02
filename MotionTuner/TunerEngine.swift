@@ -25,6 +25,10 @@ final class TunerEngine {
         try decode(CatalogIndex.self, method: "parseCatalogsJSON", sources)
     }
 
+    func applyNumberCatalog(_ index: CatalogIndex, catalogJSON: String) throws -> CatalogIndex {
+        try decode(CatalogIndex.self, method: "applyNumberCatalogJSON", NumberOverlayRequest(index: index, catalogJSON: catalogJSON))
+    }
+
     func analyze(_ request: AnalyzeRequest) throws -> Analysis {
         try decode(Analysis.self, method: "analyzeItemJSON", request)
     }
@@ -36,6 +40,10 @@ final class TunerEngine {
             seek: analysis.timeline.seek,
             seekNote: analysis.timeline.seekNote
         ))
+    }
+
+    func retargetKeyframe(_ request: KeyframeMoveRequest) throws -> KeyframeMoveResult {
+        try decode(KeyframeMoveResult.self, method: "retargetKeyframeJSON", request)
     }
 
     func applyEdits(_ request: EditRequest) throws -> EditResult {

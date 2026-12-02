@@ -14,6 +14,7 @@ struct TimelineView: View {
     @EnvironmentObject private var model: AppModel
     @State private var expanded: Set<String> = []
     @State private var zoomMonitor: Any?
+    @State private var dragKeyframe: String?
 
     private let nameWidth: CGFloat = 188
     private let rulerHeight: CGFloat = 22
@@ -171,11 +172,31 @@ struct TimelineView: View {
         .gesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { value in
-                    let span = canvas - 16
-                    let time = Double(max(0, value.location.x - 8) / max(span, 1)) * duration
-                    model.seek(to: time, pause: true)
+                    let time = timeAt(value.location.x, duration: duration, canvas: canvas)
+                    let active: String
+                    if let current = dragKeyframe {
+                        active = current
+                    } else if let hit = nearestKeyframe(rows: rows, duration: duration, canvas: canvas, at: value.startLocation) {
+                        active = hit.paramID
+                        dragKeyframe = hit.paramID
+                    } else {
+                        active = ""
+                        dragKeyframe = ""
+                    }
+                    if active.isEmpty {
+                        model.seek(to: time, pause: true)
+                    } else {
+                        model.moveKeyframe(paramID: active, to: time, commit: false)
+                    }
                 }
                 .onEnded { value in
+                    let dragged = dragKeyframe
+                    dragKeyframe = nil
+                    if let dragged, !dragged.isEmpty {
+                        let time = timeAt(value.location.x, duration: duration, canvas: canvas)
+                        model.moveKeyframe(paramID: dragged, to: time, commit: true)
+                        return
+                    }
                     if let hit = nearestKeyframe(rows: rows, duration: duration, canvas: canvas, at: value.location) {
                         model.focusTimeline(section: hit.section, paramID: hit.paramID, time: hit.time)
                         return
@@ -213,7 +234,7 @@ struct TimelineView: View {
             }
             .padding(.leading, row.depth == 0 ? 6 : 18)
             .frame(width: nameWidth, height: rowHeight, alignment: .leading)
-            .background(model.focusSection == row.section && row.depth == 0 ? Color.white.opacity(0.06) : Color.clear)
+            .background(rowSelected(row) ? Color.white.opacity(0.06) : Color.clear)
         }
         .buttonStyle(.borderless)
         .foregroundStyle(EditorChrome.text)
@@ -227,7 +248,7 @@ struct TimelineView: View {
                 if let time = frame.time {
                     diamond
                         .position(x: 8 + CGFloat(time / duration) * (width - 16), y: rowHeight / 2)
-                        .help(frame.label)
+                        .help(frame.label.isEmpty ? "拖动改这一帧的时间" : frame.label + " · 拖动改时间")
                         .allowsHitTesting(false)
                 }
             }
@@ -247,7 +268,6 @@ struct TimelineView: View {
         .contentShape(Rectangle())
     }
 
-    @ViewBuilder
     @ViewBuilder
     private func bar(_ row: TimelineRow, width: CGFloat, duration: Double) -> some View {
         if row.depth == 0 {
@@ -349,6 +369,15 @@ struct TimelineView: View {
         return list
     }
 
+    private func rowSelected(_ row: TimelineRow) -> Bool {
+        guard row.depth == 0 else { return false }
+        if model.focusSection == row.section { return true }
+        guard let document = model.document,
+              let selected = document.selectedLayerID,
+              let layer = document.analysis.layers.first(where: { $0.id == selected }) else { return false }
+        return layerAnimationNames(layer, analysis: document.analysis).contains(row.section)
+    }
+
     private func transportButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
@@ -393,6 +422,11 @@ struct TimelineView: View {
         }
         let hue = Double(abs(hash) % 360) / 360
         return Color(hue: hue, saturation: 0.28, brightness: 0.62)
+    }
+
+    private func timeAt(_ x: CGFloat, duration: Double, canvas: CGFloat) -> Double {
+        let span = canvas - 16
+        return Double(max(0, x - 8) / max(span, 1)) * duration
     }
 
     private func nearestKeyframe(rows: [TimelineRow], duration: Double, canvas: CGFloat, at point: CGPoint) -> (section: String, paramID: String, time: Double)? {

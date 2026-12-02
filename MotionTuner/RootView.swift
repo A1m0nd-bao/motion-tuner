@@ -38,7 +38,7 @@ struct RootView: View {
             }
             VStack(spacing: 0) {
                 PreviewPane()
-                    .frame(minWidth: 480, maxWidth: .infinity, maxHeight: .infinity, minHeight: 220)
+                    .frame(minWidth: 480, maxWidth: .infinity, minHeight: 220, maxHeight: .infinity)
                 if model.showTimeline {
                     timelineSplitter(windowHeight: height)
                     TimelineView()
@@ -50,7 +50,7 @@ struct RootView: View {
             if inspector {
                 separator
                 InspectorView()
-                    .frame(width: 292)
+                    .frame(width: 336)
                     .frame(maxHeight: .infinity)
             }
         }

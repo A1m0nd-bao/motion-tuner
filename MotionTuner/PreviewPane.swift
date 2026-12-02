@@ -9,7 +9,12 @@ struct PreviewPane: View {
         ZStack {
             Color(nsColor: .windowBackgroundColor)
             if let document = model.document, document.previewRoot != nil {
-                PreviewWebView(
+                VStack(spacing: 0) {
+                    if !document.analysis.states.isEmpty {
+                        stateBar(document)
+                        Rectangle().fill(EditorChrome.line).frame(height: 1)
+                    }
+                    PreviewWebView(
                     relativePath: document.primaryRelative,
                     accessRoot: document.previewRoot,
                     token: document.previewToken,
@@ -20,7 +25,8 @@ struct PreviewPane: View {
                     transportToken: model.transportToken,
                     transportScript: model.transportScript,
                     onSelectLayer: { model.selectLayer($0) }
-                )
+                    )
+                }
             } else {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("预览会显示在这里")
@@ -37,6 +43,24 @@ struct PreviewPane: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         }
+    }
+
+    private func stateBar(_ document: OpenDocument) -> some View {
+        ScrollView(.horizontal) {
+            HStack(alignment: .top, spacing: 16) {
+                ForEach(document.analysis.states) { control in
+                    StateSwitch(control: control, activeID: model.activePreviewStates[control.id] ?? "") { optionID in
+                        model.applyState(controlID: control.id, optionID: optionID)
+                    }
+                    .frame(maxWidth: 280, alignment: .leading)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+        .scrollIndicators(.hidden)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(EditorChrome.panel)
     }
 }
 
@@ -86,12 +110,10 @@ struct PreviewWebView: NSViewRepresentable {
             guard let url = URL(string: "tuner://local/" + encoded) else { return }
             _ = accessRoot
             webView.load(URLRequest(url: url))
-        } else if transportChanged {
-            context.coordinator.evaluate(transportScript, on: webView)
-        } else if stateChanged {
-            context.coordinator.evaluate(stateScript, on: webView)
-        } else if selectionChanged {
-            context.coordinator.highlight(selectedLayerID, on: webView)
+        } else {
+            if stateChanged { context.coordinator.evaluate(stateScript, on: webView) }
+            if transportChanged { context.coordinator.evaluate(transportScript, on: webView) }
+            if selectionChanged { context.coordinator.highlight(selectedLayerID, on: webView) }
         }
     }
 
@@ -115,12 +137,18 @@ struct PreviewWebView: NSViewRepresentable {
             let current = script
             let selected = selectedLayerID
             let transport = transportScript
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self, weak webView] in
-                guard let webView else { return }
-                webView.evaluateJavaScript(current, completionHandler: nil)
-                self?.highlight(selected, on: webView)
-                if !transport.isEmpty {
-                    webView.evaluateJavaScript(transport, completionHandler: nil)
+            let state = stateScript
+            for delay in [0.55, 1.4] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak webView] in
+                    guard let webView else { return }
+                    webView.evaluateJavaScript(current, completionHandler: nil)
+                    self?.highlight(selected, on: webView)
+                    if !state.isEmpty {
+                        webView.evaluateJavaScript(state, completionHandler: nil)
+                    }
+                    if !transport.isEmpty {
+                        webView.evaluateJavaScript(transport, completionHandler: nil)
+                    }
                 }
             }
         }

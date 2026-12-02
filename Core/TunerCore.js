@@ -1,10 +1,10 @@
 /* 动效调参核心。纯函数，供 macOS JavaScriptCore 与 node 测试共用。
-   不改写比例表达式、路径 d、形变端点，也不拆 vendor / base64 包。
+   跟主时长走的比例表达式只按比例显示，不改写成常量。路径 d、形变端点不改写，也不拆 vendor / base64 包。
    能从上下文读懂的时长、延迟、缓动、分段时间点直接可改。
    times 数组和关键帧百分比按原顺序写回。图层位置和图片地址按源码原来的写法写回。 */
 (function (root) {
   const SITE = "https://a1m0nd-bao.github.io/loci-motion-preview/";
-  const ATTRS = ["flow-duration", "click-duration", "duration", "bounce", "strength", "interval", "speed"];
+  const ATTRS = ["flow-duration", "click-duration", "duration", "bounce", "strength", "interval", "speed", "loop", "repeat"];
   const NUM = "-?(?:\\d+\\.\\d+|\\.\\d+|\\d+)";
   const NUM_RE = new RegExp("^" + NUM + "$");
 
@@ -67,6 +67,7 @@
     if (label && /秒/.test(label)) return "s";
     if (name === "bounce" || name === "strength" || name === "speed") return "unitless";
     if (name === "duration" || name === "flow-duration" || name === "click-duration" || name === "interval") return "s";
+    if (name === "loop" || name === "repeat") return "unitless";
     return "unitless";
   }
 
@@ -913,6 +914,13 @@
     return name;
   }
 
+  function targetHint(name) {
+    const raw = String(name || "").replace(/^this\./, "");
+    if (!/^[A-Za-z_][\w-]*$/.test(raw)) return "";
+    if (!meaningfulTarget(raw)) return "";
+    return "；#" + raw + ", ." + raw;
+  }
+
   function sideTitle(name, text, itemName) {
     if (!name) return "";
     const cup = /碰杯|cheers|杯/.test(String(text || "") + "\n" + String(itemName || ""));
@@ -1665,7 +1673,7 @@
           value: Number(token),
           unit: prop === "rotate" ? "deg" : "unitless",
           index: seen,
-          source: basename(file.name) + " · " + section + " " + prop,
+          source: basename(file.name) + " · " + section + " " + prop + targetHint(target),
           binding: { file: file.name, start: at, end: at + token.length, original: token, kind: "number" },
         });
       });
@@ -1926,8 +1934,10 @@
   }
 
   function layerSelector(el) {
-    if (el.id && /^[A-Za-z_][\w-]*$/.test(el.id) && !isGeneratedId(el.id)) return "#" + el.id;
     const classes = el.classes.filter((name) => /^[A-Za-z_][\w-]*$/.test(name) && !isGeneratedId(name));
+    if (el.id && /^[A-Za-z_][\w-]*$/.test(el.id) && !isGeneratedId(el.id)) {
+      return "#" + el.id + classes.map((name) => "." + name).join("");
+    }
     if (classes.length) return "." + classes.join(".");
     if (el.id && /^[A-Za-z_][\w-]*$/.test(el.id)) return "#" + el.id;
     if (el.id) return "[id=\"" + el.id.replace(/"/g, "") + "\"]";
@@ -2268,28 +2278,305 @@
     return null;
   }
 
+  function identHas(text, name) {
+    return new RegExp("(?:^|[^A-Za-z0-9_$])" + String(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?:$|[^A-Za-z0-9_$])").test(text);
+  }
+
+  function durationAliasSet(text) {
+    const names = new Set(["this.duration"]);
+    const decl = /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*([^;\n]{0,240})/g;
+    let match;
+    while ((match = decl.exec(text))) {
+      if (/getAttribute\(\s*['"]duration['"]/.test(match[2]) || identHas(match[2], "this.duration")) names.add(match[1]);
+    }
+    const assign = /(?:^|[^\w$])([A-Za-z_$][\w$]*)\s*=\s*this\.duration\b/g;
+    while ((match = assign.exec(text))) names.add(match[1]);
+    return names;
+  }
+
+  function bridgedDurationVars(text, aliases) {
+    const found = [];
+    const re = /setProperty\(\s*(['"])(--[\w-]+)\1\s*,\s*(`[^`]*`|"[^"]*"|'[^']*')/g;
+    let match;
+    while ((match = re.exec(text))) {
+      const body = match[3];
+      if (/getAttribute\(\s*['"]duration['"]/.test(body) || identHas(body, "this.duration")) {
+        found.push(match[2]);
+        continue;
+      }
+      for (const name of aliases) {
+        if (name === "this.duration") continue;
+        if (identHas(body, name)) {
+          found.push(match[2]);
+          break;
+        }
+      }
+    }
+    return [...new Set(found)];
+  }
+
+  function animationVarPairs(text) {
+    const pairs = [];
+    const animRe = /animation\s*:\s*([^;{}]+)/g;
+    let match;
+    while ((match = animRe.exec(text))) {
+      for (const part of splitTopComma(match[1])) {
+        const variable = /var\(\s*(--[\w-]+)\s*\)/.exec(part);
+        if (!variable) continue;
+        const tokens = tokenizeCssList(part);
+        let name = "";
+        let timed = false;
+        for (const token of tokens) {
+          if (parseTimeToken(token)) timed = true;
+          if (token.startsWith("var(")) continue;
+          if (/^(infinite|normal|reverse|alternate|alternate-reverse|forwards|backwards|both|running|paused|none)$/.test(token)) continue;
+          if (bezierParts(token) || EASE_KEYWORDS[token]) continue;
+          if (/^-?\d/.test(token) || token.startsWith("steps(")) continue;
+          if (!name) name = token;
+        }
+        if (name && !timed) pairs.push({ name, variable: variable[1] });
+      }
+    }
+    return pairs;
+  }
+
+  function splitTopTernary(expr) {
+    let depth = 0;
+    let mark = -1;
+    for (let i = 0; i < expr.length; i += 1) {
+      const c = expr[i];
+      if (c === "(") depth += 1;
+      else if (c === ")") depth = Math.max(0, depth - 1);
+      else if (depth === 0 && c === "?" && mark < 0) mark = i;
+      else if (depth === 0 && c === ":" && mark >= 0) {
+        return { cond: expr.slice(0, mark).trim(), yes: expr.slice(mark + 1, i).trim(), no: expr.slice(i + 1).trim() };
+      }
+    }
+    return null;
+  }
+
+  function factorOf(expr, aliases) {
+    const text = String(expr || "").trim().replace(/^\((.*)\)$/, "$1").trim();
+    if (aliases.has(text)) return 1;
+    let match = new RegExp("^([A-Za-z_$][\\w$]*)\\s*\\*\\s*(" + NUM + ")$").exec(text);
+    if (match && aliases.has(match[1])) return Number(match[2]);
+    match = new RegExp("^(" + NUM + ")\\s*\\*\\s*([A-Za-z_$][\\w$]*)$").exec(text);
+    if (match && aliases.has(match[2])) return Number(match[1]);
+    return null;
+  }
+
+  function quotedIdents(text) {
+    return [...String(text || "").matchAll(/['"]([A-Za-z_][\w-]*)['"]/g)].map((match) => match[1]);
+  }
+
+  function deriveDurations(files, params) {
+    const main = params.find((param) => param.role === "attribute" && param.key === "duration" && param.confirmed)
+      || params.find((param) => param.role === "const" && /^duration$/i.test(param.key) && param.confirmed);
+    if (!main) return [];
+    const items = [];
+    const seen = new Set();
+    function push(item) {
+      const id = item.kind + ":" + item.section + ":" + String(item.factor);
+      if (seen.has(id)) return;
+      seen.add(id);
+      items.push({
+        id,
+        section: item.section,
+        kind: item.kind,
+        factor: item.factor,
+        mainKey: main.key,
+        mainRole: main.role,
+        label: item.label,
+        note: item.note,
+      });
+    }
+    const bridges = new Set();
+    for (const file of files) {
+      const text = file.text || "";
+      for (const variable of bridgedDurationVars(text, durationAliasSet(text))) bridges.add(variable);
+    }
+    for (const file of files) {
+      for (const pair of animationVarPairs(file.text || "")) {
+        if (!bridges.has(pair.variable)) continue;
+        push({
+          section: pair.name,
+          kind: "duration",
+          factor: 1,
+          label: pair.name + " 时长",
+          note: "跟随主时长 × 1。样式是 var(" + pair.variable + ")，改主时长后这一条的秒数一起变。",
+        });
+      }
+    }
+    for (const file of files) {
+      const text = file.text || "";
+      const aliases = durationAliasSet(text);
+      if (![...aliases].some((name) => identHas(text, name))) continue;
+      const re = /\b(duration|delay)\s*:\s*([^,\n}]{1,160})/g;
+      let match;
+      while ((match = re.exec(text))) {
+        const kind = match[1];
+        const expr = match[2].trim();
+        const before = text.slice(Math.max(0, match.index - 800), match.index);
+        const lists = [...before.matchAll(/\[\s*((?:['"][A-Za-z_][\w-]*['"]\s*,\s*)+['"][A-Za-z_][\w-]*['"])\s*\]/g)];
+        const list = lists.length ? lists[lists.length - 1] : null;
+        const names = list ? quotedIdents(list[1]) : [];
+        const noun = kind === "delay" ? " 延迟" : " 时长";
+        const ternary = splitTopTernary(expr);
+        if (ternary) {
+          const yes = factorOf(ternary.yes, aliases);
+          const no = factorOf(ternary.no, aliases);
+          const quoted = /===?\s*['"]([A-Za-z_][\w-]*)['"]/.exec(ternary.cond);
+          const yesName = quoted ? quoted[1] : "";
+          if (yes != null && yesName) {
+            push({
+              section: yesName,
+              kind,
+              factor: yes,
+              label: yesName + noun,
+              note: "跟随主时长 × " + trimNum(yes) + "。源码仍是表达式，不改成常量。",
+            });
+          }
+          if (no != null) {
+            const others = names.filter((name) => name !== yesName);
+            const targets = others.length ? others : (yesName ? [] : []);
+            for (const name of targets) {
+              push({
+                section: name,
+                kind,
+                factor: no,
+                label: name + noun,
+                note: "跟随主时长 × " + trimNum(no) + "。源码仍是表达式，不改成常量。",
+              });
+            }
+          }
+          continue;
+        }
+        const factor = factorOf(expr, aliases);
+        if (factor == null || Math.abs(factor - 1) < 1e-9) continue;
+        push({
+          section: kind === "delay" ? "派生延迟" : "派生时长",
+          kind,
+          factor,
+          label: kind === "delay" ? "派生延迟" : "派生时长",
+          note: "跟随主时长 × " + trimNum(factor) + "。源码仍是表达式，不改成常量。",
+        });
+      }
+    }
+    return items;
+  }
+
   function extractTimelineLinks(files, params) {
     const uses = {};
     const loops = [];
     let shared = null;
     for (const file of files) {
       const text = file.text || "";
-      const animRe = /animation\s*:\s*([A-Za-z_][\w-]*)\b([^;{}]*)/g;
+      const animRe = /animation\s*:\s*([^;{}]+)/g;
       let match;
       while ((match = animRe.exec(text))) {
         if (hidden(file, match.index)) continue;
-        const name = match[1];
-        const rest = match[2] || "";
-        const variable = /var\(\s*(--[\w-]+)\s*\)/.exec(rest);
-        if (variable && !uses[name]) uses[name] = variable[1];
-        if (/\binfinite\b/.test(rest) && !loops.includes(name)) loops.push(name);
+        for (const part of splitTopComma(match[1])) {
+          const tokens = tokenizeCssList(part);
+          let name = "";
+          for (const token of tokens) {
+            if (token === "none") continue;
+            if (/^(infinite|normal|reverse|alternate|alternate-reverse|forwards|backwards|both|running|paused)$/.test(token)) continue;
+            if (parseTimeToken(token) || bezierParts(token) || EASE_KEYWORDS[token]) continue;
+            if (/^-?\d/.test(token) || token.startsWith("var(") || token.startsWith("steps(")) continue;
+            if (!name) name = token;
+          }
+          if (!name || name === "none") continue;
+          const variable = /var\(\s*(--[\w-]+)\s*\)/.exec(part);
+          if (variable && !uses[name]) uses[name] = variable[1];
+          if (/\binfinite\b/.test(part) && !loops.includes(name)) loops.push(name);
+        }
       }
       if (!shared && /\.animate\(\s*[A-Za-z_$][\w$]*\s*,\s*\{[^}]*\bduration\b/.test(text)) {
         const constant = params.find((param) => param.role === "const" && /^duration$/i.test(param.key) && secondsOf(param) != null);
         if (constant) shared = { key: constant.key, role: constant.role };
       }
     }
-    return { uses, loops, shared };
+    return { uses, loops, shared, derived: [] };
+  }
+
+  function totalDurationWrite(payload) {
+    const analysis = payload.analysis || payload;
+    const params = analysis.params || [];
+    const links = analysis.timelineLinks || {};
+    const total = Number(analysis.timeline && analysis.timeline.duration) || 0;
+    const ids = [];
+    function add(key, role) {
+      if (!key || !role) return;
+      const id = key + "\u001f" + role;
+      if (!ids.includes(id)) ids.push(id);
+    }
+    for (const item of links.derived || []) {
+      if (item.kind === "duration") add(item.mainKey, item.mainRole);
+    }
+    const useVars = [...new Set(Object.values(links.uses || {}))];
+    for (const key of useVars) {
+      if (params.some((param) => param.key === key && param.role === "css-var" && param.confirmed)) add(key, "css-var");
+    }
+    if (!ids.length) return { editable: false, code: "none", key: "", role: "" };
+    if (ids.length > 1) return { editable: false, code: "many", key: "", role: "" };
+    const parts = ids[0].split("\u001f");
+    const param = params.find((item) => item.key === parts[0] && item.role === parts[1] && item.confirmed && item.role !== "literal-candidate");
+    if (!param || !param.bindings || !param.bindings.length) return { editable: false, code: "unbound", key: parts[0], role: parts[1] };
+    const seconds = secondsOf(param);
+    if (seconds == null) return { editable: false, code: "unit", key: param.key, role: param.role };
+    if (Math.abs(seconds - total) > 0.001) return { editable: false, code: "mismatch", key: param.key, role: param.role };
+    return { editable: true, code: "ok", key: param.key, role: param.role };
+  }
+
+  function retargetKeyframe(payload) {
+    const params = (payload.params || []).map((param) => Object.assign({}, param, {
+      marker: param.marker ? Object.assign({}, param.marker) : param.marker,
+    }));
+    const paramId = payload.paramId || "";
+    const param = params.find((item) => item.key + "\u001f" + item.role === paramId);
+    if (!param || !param.marker) return { params: payload.params || [], moved: false, reason: "这一帧没有可写回的时间。" };
+    const local = localOf(param, params);
+    if (!local || (local.localUnit !== "percent" && local.localUnit !== "ratio")) {
+      return { params: payload.params || [], moved: false, reason: "这一帧的时间不是百分比或 0–1 分段，拖动不会写回。" };
+    }
+    const section = param.section || "整体";
+    const timeline = buildTimeline(params, payload.links || {}, {});
+    const track = timeline.tracks.find((item) => item.label === section);
+    if (!track || !track.rangeKnown || track.start == null || track.end == null || track.end <= track.start) {
+      return { params: payload.params || [], moved: false, reason: "这一轨的时长未知，不能拖关键帧。" };
+    }
+    const span = track.end - track.start;
+    let ratio = (Number(payload.time) - track.start) / span;
+    if (!Number.isFinite(ratio)) ratio = 0;
+    ratio = Math.max(0, Math.min(1, ratio));
+    const unit = local.localUnit;
+    let next = unit === "percent" ? ratio * 100 : ratio;
+    const segments = params.filter((item) => (item.section || "整体") === section && item.group === "segment" && item.unit === unit);
+    const segment = segments.find((item) => Math.abs(Number(item.value) - Number(local.local)) < 1e-6);
+    if (!segment) return { params: payload.params || [], moved: false, reason: "没有对应的分段时间点，拖动不会写回。" };
+    const others = segments
+      .filter((item) => item !== segment)
+      .map((item) => Number(item.value))
+      .filter((value) => Number.isFinite(value))
+      .sort((a, b) => a - b);
+    const old = Number(segment.value);
+    const lower = others.filter((value) => value < old - 1e-9).pop();
+    const upper = others.find((value) => value > old + 1e-9);
+    if (lower != null) next = Math.max(lower, next);
+    if (upper != null) next = Math.min(upper, next);
+    if (Math.abs(next - old) < 1e-9) return { params, moved: false, reason: "" };
+    segment.value = next;
+    for (const item of params) {
+      if ((item.section || "整体") !== section || !item.marker) continue;
+      if (item.marker.kind !== unit) continue;
+      if (Math.abs(Number(item.marker.value) - old) < 1e-6) item.marker.value = next;
+    }
+    const ordered = segments.slice().sort((a, b) => Number(a.value) - Number(b.value));
+    ordered.forEach((item, index) => {
+      item.min = index === 0 ? 0 : Number(ordered[index - 1].value);
+      item.max = index === ordered.length - 1 ? (unit === "percent" ? 100 : 1) : Number(ordered[index + 1].value);
+    });
+    return { params, moved: true, reason: "" };
   }
 
   function localOf(param, params) {
@@ -2335,6 +2622,15 @@
       const source = list.find((param) => param.key === uses[name] && param.role === "css-var");
       const seconds = secondsOf(source);
       if (seconds != null && clockFor(name).duration == null) clockFor(name).duration = seconds;
+    }
+    for (const item of (links && links.derived) || []) {
+      const source = list.find((param) => param.key === item.mainKey && param.role === item.mainRole);
+      const seconds = secondsOf(source);
+      if (seconds == null || !Number.isFinite(Number(item.factor))) continue;
+      const clock = clockFor(item.section || "整体");
+      if (item.kind !== "duration") continue;
+      const scaled = seconds * Number(item.factor);
+      if (clock.duration == null) clock.duration = scaled;
     }
     let sharedSeconds = null;
     if (links && links.shared) {
@@ -2505,6 +2801,7 @@
     const states = detectStates(stateFiles);
     const stateSummary = stateSummaryFor(states, readOnlyShell);
     const timelineLinks = extractTimelineLinks(stateFiles, params);
+    timelineLinks.derived = readOnlyShell ? [] : deriveDurations(stateFiles, params);
     const seek = detectSeek(joined, engines, readOnlyShell);
     const timeline = buildTimeline(params, timelineLinks, seek);
     const coverage = buildCoverage(readOnlyShell, readOnlyShell ? "这是 iframe / srcdoc 外壳。可以预览，本轮不改写内部文档，也不列出图层。" : "", params, engines, joined);
@@ -2860,14 +3157,16 @@ function tunerNodes(selector) {
   walk(document);
   return found;
 }
-window.__tunerApplyState = (controlId, optionId) => {
+function tunerApplyStateNow(controlId, optionId) {
   const control = (payload.states || []).find((item) => item.id === controlId);
-  if (!control || !control.apply) return;
+  if (!control || !control.apply) return 0;
   const spec = control.apply;
   const key = optionId || (control.options && control.options[0] && control.options[0].id);
+  let applied = 0;
   if (spec.type === "attribute") {
     const raw = spec.map ? spec.map[key] : "";
     tunerNodes(spec.selector).forEach((node) => {
+      applied += 1;
       if (raw === "__remove__") node.removeAttribute(spec.name);
       else node.setAttribute(spec.name, raw == null ? "" : String(raw));
     });
@@ -2879,16 +3178,31 @@ window.__tunerApplyState = (controlId, optionId) => {
       if (spec.inner) {
         tunerNodes(selector).forEach((host) => {
           const button = host.shadowRoot && host.shadowRoot.querySelector(spec.inner);
-          if (button) button.click();
+          if (button) { button.click(); applied += 1; }
         });
       } else {
         const node = tunerNodes(selector)[0];
-        if (node) node.click();
+        if (node) { node.click(); applied += 1; }
       }
     } finally {
       window.__tunerApplyingState = false;
     }
   }
+  return applied;
+}
+window.__tunerApplyState = (controlId, optionId) => {
+  window.__tunerPendingState = { controlId, optionId };
+  if (tunerApplyStateNow(controlId, optionId)) return;
+  let tries = 0;
+  const timer = setInterval(() => {
+    tries += 1;
+    const pending = window.__tunerPendingState || {};
+    if (pending.controlId !== controlId || pending.optionId !== optionId || tries > 24) {
+      clearInterval(timer);
+      return;
+    }
+    if (tunerApplyStateNow(controlId, optionId)) clearInterval(timer);
+  }, 150);
 };
 window.__tunerSelect = (id) => { tunerStamp(); tunerPaint(id || ""); };
 if (!window.__tunerLayerReady) {
@@ -2953,6 +3267,163 @@ window.__tunerSeek = (seconds) => {
 `;
   }
 
+  const NUMBER_WINDOWS = {
+    "Web 组件 v1": "web-v1",
+    "Web v2": "web-v2",
+    "Web v3": "web-v3",
+    "Lottie 动效 v1（当前产品转换稿）": "lottie-v1",
+    "Lottie 上一款产品（7 月前）": "lottie-prev",
+    "参考库": "reference",
+    "产品 Lottie（7 月后）": "lottie-product",
+    "视频动效": "video",
+    "GIF": "gif",
+    "实践型动效": "practice",
+    "Motion 原生示例": "motion",
+  };
+
+  const NUMBER_GROUP_SPECS = [
+    { id: "web-v1", title: "Web v1", detail: "Web 组件 v1" },
+    { id: "web-v2", title: "Web v2", detail: "Web v2" },
+    { id: "web-v3", title: "Web v3", detail: "Web v3" },
+    { id: "lottie-v1", title: "Lottie v1", detail: "当前产品转换稿 · 暂不支持编辑" },
+    { id: "lottie-prev", title: "Lottie 上一款产品", detail: "7 月前 · 暂不支持编辑" },
+    { id: "reference", title: "参考库", detail: "参考 Lottie · 暂不支持编辑" },
+    { id: "lottie-product", title: "产品 Lottie", detail: "7 月后 · 暂不支持编辑" },
+    { id: "video", title: "视频", detail: "暂不支持编辑" },
+    { id: "gif", title: "GIF", detail: "暂不支持编辑" },
+    { id: "practice", title: "实践", detail: "暂不支持编辑" },
+    { id: "motion", title: "Motion 示例", detail: "Motion 原生示例" },
+  ];
+
+  function numberGroupId(entry) {
+    const windowName = String((entry && entry.window) || "");
+    if (NUMBER_WINDOWS[windowName]) return NUMBER_WINDOWS[windowName];
+    const slug = windowName.trim().toLowerCase().replace(/\s+/g, "-").replace(/[^a-z0-9\-\u4e00-\u9fff]/g, "") || "other";
+    return "extra-" + slug;
+  }
+
+  function numberCanOpen(entry, groupId) {
+    if (!entry || entry.alias_of) return false;
+    if (entry.status === "已下线") return false;
+    if (groupId === "motion") return true;
+    return entry.editable_in_tuner === true
+      && entry.status === "正式"
+      && (groupId === "web-v1" || groupId === "web-v2" || groupId === "web-v3");
+  }
+
+  function decorateNumber(item, entry, order, created) {
+    const lookup = created || !numberCanOpen(entry, item.group);
+    const next = Object.assign({}, item, { catalogOrder: order });
+    if (entry.number) next.catalogNumber = String(entry.number);
+    if (entry.title) next.catalogTitle = String(entry.title);
+    if (entry.status) next.numberStatus = String(entry.status);
+    if (entry.alias_of) next.aliasOf = String(entry.alias_of);
+    if (entry.preview_url) next.previewPage = String(entry.preview_url);
+    next.lookupOnly = lookup;
+    if (entry.status === "已下线") next.supportLabel = "已下线";
+    else if (lookup) next.supportLabel = "暂不支持";
+    return next;
+  }
+
+  function blankNumberItem(entry, groupId) {
+    let motionVersion = "";
+    if (groupId === "web-v1") motionVersion = "v1";
+    else if (groupId === "web-v2") motionVersion = "v2";
+    else if (groupId === "web-v3") motionVersion = "v3";
+    else if (groupId === "motion") motionVersion = "motion";
+    return {
+      id: String(entry.id),
+      name: String(entry.title || entry.id || ""),
+      group: groupId,
+      motionVersion,
+      category: "",
+      description: String(entry.notes || ""),
+      controls: [],
+      remoteDir: "",
+      files: [],
+    };
+  }
+
+  function sortNumberedItems(items) {
+    return items
+      .map((item, index) => ({ item, index }))
+      .sort((a, b) => {
+        const left = Number.isFinite(a.item.catalogOrder) ? a.item.catalogOrder : 1000000 + a.index;
+        const right = Number.isFinite(b.item.catalogOrder) ? b.item.catalogOrder : 1000000 + b.index;
+        return left - right;
+      })
+      .map((row) => {
+        const copy = Object.assign({}, row.item);
+        delete copy.catalogOrder;
+        return copy;
+      });
+  }
+
+  function applyNumberCatalog(payload) {
+    const index = payload.index || { site: SITE, groups: [] };
+    const catalog = JSON.parse(payload.catalogJSON || "{}");
+    const entries = Array.isArray(catalog.entries) ? catalog.entries : [];
+    const pending = new Map();
+    entries.forEach((entry, order) => {
+      if (!entry || !entry.id) return;
+      const groupId = numberGroupId(entry);
+      const key = groupId + "\n" + String(entry.id);
+      if (!pending.has(key)) pending.set(key, { entry, order, groupId });
+    });
+    const groups = (index.groups || []).map((group) => ({
+      id: group.id,
+      title: group.title,
+      detail: group.detail,
+      items: (group.items || []).map((item) => {
+        const key = group.id + "\n" + String(item.id);
+        const row = pending.get(key);
+        if (!row) return item;
+        pending.delete(key);
+        return decorateNumber(item, row.entry, row.order, false);
+      }),
+    }));
+    const byId = new Map(groups.map((group) => [group.id, group]));
+    pending.forEach((row) => {
+      const created = decorateNumber(blankNumberItem(row.entry, row.groupId), row.entry, row.order, true);
+      let group = byId.get(row.groupId);
+      if (!group) {
+        const spec = NUMBER_GROUP_SPECS.find((item) => item.id === row.groupId);
+        const windowName = String(row.entry.window || row.groupId);
+        group = {
+          id: row.groupId,
+          title: spec ? spec.title : windowName,
+          detail: spec ? spec.detail : "暂不支持编辑",
+          items: [],
+        };
+        byId.set(row.groupId, group);
+      }
+      group.items.push(created);
+    });
+    const ordered = [];
+    const seen = new Set();
+    NUMBER_GROUP_SPECS.forEach((spec) => {
+      const group = byId.get(spec.id);
+      if (!group) return;
+      ordered.push({
+        id: group.id,
+        title: group.title,
+        detail: group.detail,
+        items: sortNumberedItems(group.items),
+      });
+      seen.add(spec.id);
+    });
+    byId.forEach((group, id) => {
+      if (seen.has(id)) return;
+      ordered.push({
+        id: group.id,
+        title: group.title,
+        detail: group.detail,
+        items: sortNumberedItems(group.items),
+      });
+    });
+    return { site: index.site || SITE, groups: ordered };
+  }
+
   function callJSON(name, json) {
     const payload = JSON.parse(json);
     const value = api[name](payload);
@@ -2963,11 +3434,14 @@ window.__tunerSeek = (seconds) => {
     site: SITE,
     unitLabel,
     parseCatalogs,
+    applyNumberCatalog,
     parseWebCatalog,
     parseMotionCatalog,
     collectReferences,
     analyzeItem,
     rebuildTimeline: (payload) => buildTimeline(payload.params || [], payload.links || {}, { mode: payload.seek || "none", note: payload.seekNote || "" }),
+    retargetKeyframe,
+    totalDurationWrite,
     applyEdits,
     paramsDocument,
     buildMotionDocument,
@@ -2978,8 +3452,11 @@ window.__tunerSeek = (seconds) => {
     engineLabel,
   };
   api.parseCatalogsJSON = (json) => callJSON("parseCatalogs", json);
+  api.applyNumberCatalogJSON = (json) => callJSON("applyNumberCatalog", json);
   api.analyzeItemJSON = (json) => callJSON("analyzeItem", json);
   api.rebuildTimelineJSON = (json) => callJSON("rebuildTimeline", json);
+  api.retargetKeyframeJSON = (json) => callJSON("retargetKeyframe", json);
+  api.totalDurationWriteJSON = (json) => callJSON("totalDurationWrite", json);
   api.applyEditsJSON = (json) => callJSON("applyEdits", json);
   api.paramsDocumentJSON = (json) => callJSON("paramsDocument", json);
   api.buildMotionDocumentJSON = (json) => callJSON("buildMotionDocument", json);
