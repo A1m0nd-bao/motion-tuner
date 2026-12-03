@@ -28,3 +28,4 @@ jobs:
       - uses: actions/checkout@v7
       - run: xcodebuild -quiet -project MotionTuner.xcodeproj -scheme MotionTuner -configuration Debug -destination 'platform=macOS' -derivedDataPath DerivedData build
       - run: ./tools/test-model.sh
+      - run: ./tools/test-pointer.sh

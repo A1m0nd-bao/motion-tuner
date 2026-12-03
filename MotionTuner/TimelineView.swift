@@ -17,7 +17,6 @@ struct TimelineView: View {
     @State private var dragKeyframe: String?
     @State private var dragTime: Double?
     @State private var dragOrigin: Double?
-    @State private var dragBounds: ClosedRange<Double>?
 
     private let nameWidth: CGFloat = 188
     private let rulerHeight: CGFloat = 22
@@ -169,59 +168,47 @@ struct TimelineView: View {
             }
             playheadLine(height: rulerHeight + bodyHeight, canvas: canvas, duration: duration)
         }
-        .contentShape(Rectangle())
-        .highPriorityGesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { value in
-                    let time = timeAt(value.location.x, duration: duration, canvas: canvas)
-                    let active: String
-                    if let current = dragKeyframe {
-                        active = current
-                    } else if let hit = nearestKeyframe(rows: rows, duration: duration, canvas: canvas, at: value.startLocation),
-                              let bounds = model.keyframeTimeRange(hit.paramID) {
-                        active = hit.paramID
-                        dragKeyframe = hit.paramID
-                        dragOrigin = hit.time
-                        dragTime = hit.time
-                        dragBounds = bounds
-                        model.focusTimeline(section: hit.section, paramID: hit.paramID, time: hit.time)
-                    } else {
-                        active = ""
-                        dragKeyframe = ""
-                    }
-                    if active.isEmpty {
-                        model.seek(to: time, pause: true)
-                    } else {
-                        // Paint a local drag guide; parse and rebuild once on release.
-                        // Repeated JSCore round trips during mouse movement block dragging.
-                        let bounds = dragBounds ?? 0...duration
-                        dragTime = min(bounds.upperBound, max(bounds.lowerBound, time))
-                    }
-                }
-                .onEnded { value in
-                    let dragged = dragKeyframe
-                    let target = dragTime
-                    let original = dragOrigin
+        .overlay(alignment: .topLeading) {
+            TimelinePointerLayer(
+                targets: pointerTargets(rows: rows, duration: duration, canvas: canvas),
+                duration: duration, rulerHeight: rulerHeight,
+                onBegin: { target in
+                    model.focusTimeline(section: target.section, paramID: target.paramID, time: target.time)
+                    guard target.writable, let range = model.keyframeTimeRange(target.paramID) else { return nil }
+                    dragKeyframe = target.paramID
+                    dragOrigin = target.time
+                    dragTime = target.time
+                    return range
+                },
+                onDrag: { target, time in
+                    dragKeyframe = target.paramID
+                    dragTime = time
+                },
+                onEnd: { target, time in
                     dragKeyframe = nil
-                    dragTime = nil
                     dragOrigin = nil
-                    dragBounds = nil
-                    if let dragged, !dragged.isEmpty {
-                        if let target, let original, abs(target - original) > 0.000001 {
-                            model.moveKeyframe(paramID: dragged, to: target, commit: true)
-                        }
-                        return
+                    dragTime = nil
+                    if target.writable, abs(time - target.time) > 0.000001 {
+                        model.moveKeyframe(paramID: target.paramID, to: time, commit: true)
                     }
-                    if let hit = nearestKeyframe(rows: rows, duration: duration, canvas: canvas, at: value.location) {
-                        model.focusTimeline(section: hit.section, paramID: hit.paramID, time: hit.time)
-                        return
-                    }
-                    let index = Int((value.location.y - rulerHeight) / rowHeight)
-                    guard rows.indices.contains(index) else { return }
-                    let row = rows[index]
-                    model.focusTimeline(section: row.section, paramID: row.paramID, time: nil)
-                }
-        )
+                },
+                onSeek: { model.seek(to: $0, pause: true) }
+            )
+        }
+    }
+
+    private func pointerTargets(rows: [TimelineRow], duration: Double, canvas: CGFloat) -> [TimelinePointerTarget] {
+        rows.enumerated().flatMap { index, row in
+            row.keyframes.compactMap { frame in
+                guard let time = frame.time else { return nil }
+                let displayed = dragKeyframe == frame.paramId ? (dragTime ?? time) : time
+                return TimelinePointerTarget(id: row.id + ":" + frame.paramId, section: row.section,
+                    paramID: frame.paramId, time: time,
+                    center: CGPoint(x: 8 + CGFloat(displayed / duration) * (canvas - 16),
+                                    y: rulerHeight + CGFloat(index) * rowHeight + rowHeight / 2),
+                    writable: frame.draggable == true)
+            }
+        }
     }
 
     private func nameCell(_ row: TimelineRow) -> some View {
@@ -419,29 +406,6 @@ struct TimelineView: View {
         }
         let hue = Double(abs(hash) % 360) / 360
         return Color(hue: hue, saturation: 0.28, brightness: 0.62)
-    }
-
-    private func timeAt(_ x: CGFloat, duration: Double, canvas: CGFloat) -> Double {
-        let span = canvas - 16
-        return Double(max(0, x - 8) / max(span, 1)) * duration
-    }
-
-    private func nearestKeyframe(rows: [TimelineRow], duration: Double, canvas: CGFloat, at point: CGPoint) -> (section: String, paramID: String, time: Double)? {
-        let span = canvas - 16
-        var best: (section: String, paramID: String, time: Double, distance: CGFloat)?
-        for (index, row) in rows.enumerated() {
-            let y = rulerHeight + CGFloat(index) * rowHeight + rowHeight / 2
-            for frame in row.keyframes {
-                guard let time = frame.time else { continue }
-                let x = 8 + CGFloat(time / duration) * span
-                let distance = hypot(x - point.x, y - point.y)
-                if distance <= 12, best == nil || distance < best!.distance {
-                    best = (row.section, frame.paramId, time, distance)
-                }
-            }
-        }
-        guard let best else { return nil }
-        return (best.section, best.paramID, best.time)
     }
 
     private func installZoom() {

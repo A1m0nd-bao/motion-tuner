@@ -26,7 +26,7 @@ final class AppModel: ObservableObject {
         get { playback.playing }
         set { playback.playing = newValue }
     }
-    @Published var timelineFeedback = "选中菱形查看数值，拖动实心菱形改时间。"
+    @Published var timelineFeedback = "拖实心菱形改关键帧；拖上方刻度移动播放头。"
     @Published var loopPlayback = true
     @Published var framesPerSecond = 30
     @Published var timelineZoom: Double = 140
@@ -774,7 +774,7 @@ final class AppModel: ObservableObject {
         activePreviewStates = [:]
         focusParamID = ""
         focusSection = ""
-        timelineFeedback = "选中菱形查看数值，拖动实心菱形改时间。"
+        timelineFeedback = "拖实心菱形改关键帧；拖上方刻度移动播放头。"
         inspectorTab = "properties"
         captureBaselines(document)
         self.document = document
