@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>关键帧与播放回归样本</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #13161b; color: #e5e8ef; font: 15px system-ui; }
+  main { width: 400px; }
+  .stage { height: 220px; border: 1px solid #515b70; border-radius: 12px; padding: 20px; }
+  .dot { width: 36px; height: 36px; border-radius: 50%; background: #af9bff; animation: travel 4s linear both; }
+  @keyframes travel {
+    0% { transform: translate(0px, 0px); opacity: 1; }
+    25% { transform: translate(60px, 0px); opacity: 1; }
+    60% { transform: translate(160px, 100px); opacity: .6; }
+    100% { transform: translate(300px, 0px); opacity: 1; }
+  }
+</style>
+<main>
+  <p>选中 travel 的 1 秒关键帧，拖动时间或修改 x/y。</p>
+  <div class="stage"><div class="dot"></div></div>
+  <p>播放应连续移动；暂停和编辑后应停在同一时刻。</p>
+</main>
+</html>

@@ -26,7 +26,7 @@
   function roleFor(path) {
     const name = basename(path).toLowerCase();
     const full = path.toLowerCase();
-    if (full.split("/").includes("vendor") || name === "motion-components.js" || name === "motion.js") return "vendor";
+    if (full.split("/").includes("vendor") || name === "motion-components.js" || /^(?:motion(?:-\d[\d.]*)?|lottie(?:[-.][\w.-]+)?)\.js$/.test(name)) return "vendor";
     if (name.endsWith(".html") || name.endsWith(".htm")) return "html";
     if (name.endsWith(".css")) return "style";
     if (name.endsWith(".js") || name.endsWith(".mjs")) return "script";
@@ -301,6 +301,9 @@
       if (!spec) return;
       const trimmed = spec.trim().replace(/&amp;/g, "&");
       if (!trimmed || isRemote(trimmed) || trimmed.startsWith("/")) return;
+      // A url(...) string inside a runtime bundle may contain JS concatenation.
+      // It is not a static dependency we can download.
+      if (/[+()`{}]/.test(trimmed)) return;
       if (trimmed.startsWith("#")) return;
       const path = stripQuery(trimmed);
       if (!path || path.endsWith("/")) return;
@@ -312,9 +315,9 @@
     };
     const patterns = [
       /(?:import\s+[^'"\n]*from\s*|import\s*)["'](\.[^"']+)["']/g,
-      /<(?:script|img|source|video|audio|link)\b[^>]*?\s(?:src|href)\s*=\s*["'](\.[^"']+)["']/gi,
-      /fetch\(\s*["'](\.[^"']+)["']/g,
-      /url\(\s*["']?(\.[^"')]+)["']?\s*\)/g,
+      /<(?:script|img|image|source|video|audio|link)\b[^>]*?\s(?:src|href|xlink:href)\s*=\s*["']([^"']+)["']/gi,
+      /fetch\(\s*["']([^"']+)["']/g,
+      /url\(\s*["']?([^"')]+)["']?\s*\)/g,
     ];
     for (const re of patterns) {
       let match;
@@ -953,7 +956,8 @@
       if (text[i] === "}") depth += 1;
       else if (text[i] === "{") {
         if (depth === 0) {
-          const body = text.slice(i, Math.min(text.length, i + 320));
+          const block = readBraceBlock(text, i);
+          const body = text.slice(i, block ? block.end : Math.min(text.length, i + 320));
           const match = /offset\s*:\s*(-?(?:\d+\.\d+|\.\d+|\d+))/.exec(body);
           return match ? match[1] : "";
         }
@@ -1453,6 +1457,7 @@
       });
     }
     scanQuotedTransforms(file, params, itemName);
+    scanWAAPIOffsets(file, params, itemName);
     scanMotionArrays(file, params);
   }
 
@@ -1508,8 +1513,14 @@
   function pushTransform(params, file, spec) {
     const word = spec.unit === "px" ? "像素" : spec.unit === "deg" ? "度" : spec.unit === "percent" ? "%" : "";
     const shown = prettyRaw(spec.raw) + (word ? " " + word : "");
+    // Independent animations can share a section, offset and property. A label
+    // match is not evidence that their source literals should be linked.
+    const baseKey = "xf:" + spec.section + ":" + spec.where + ":" + spec.prop + ":" + (spec.axis || "") + ":" + spec.index;
+    let key = baseKey;
+    let occurrence = 1;
+    while (findParam(params, key, "transform")) key = baseKey + ":" + (++occurrence);
     addUnderstood(params, {
-      key: "xf:" + spec.section + ":" + spec.where + ":" + spec.prop + ":" + (spec.axis || "") + ":" + spec.index,
+      key,
       label: spec.section + " · " + spec.where + " · " + transformTitle(spec.prop, spec.axis) + " " + shown,
       value: spec.value,
       unit: spec.unit || "unitless",
@@ -1624,12 +1635,63 @@
     while ((match = re.exec(text))) {
       if (hidden(file, match.index) || inComment(text, match.index) || inRanges(match.index, ranges) || skipMinified(text, match.index)) continue;
       const valueStart = match.index + match[0].indexOf(match[2]);
-      const arrayName = enclosingArrayName(text, match.index);
       const offset = objectOffset(text, match.index);
-      const side = sideTitle(arrayName, text, itemName);
-      const section = side || (arrayName && !/^(ease|transform)$/i.test(arrayName) ? arrayName : "关键帧");
+      const section = quotedFrameSection(text, match.index, itemName);
       const where = offset ? "offset " + prettyRaw(offset) : "关键帧";
       scanTransformValue(text, valueStart, valueStart + match[2].length, section, where, basename(file.name) + " · " + section, file, params);
+    }
+  }
+
+  function quotedFrameSection(text, index, itemName) {
+    const arrayName = enclosingArrayName(text, index);
+    const side = sideTitle(arrayName, text, itemName);
+    if (side) return side;
+    // Track helpers such as track('.ring', [...]) are independent animations.
+    // Do not merge their offset stops under a generic "关键帧" section.
+    let depth = 0;
+    for (let at = index; at >= 0; at--) {
+      if (text[at] === "]") depth++;
+      else if (text[at] === "[") {
+        if (depth) { depth--; continue; }
+        const before = text.slice(Math.max(0, at - 160), at);
+        const selector = /\(\s*["']([.#][^"']+)["']\s*,\s*$/.exec(before);
+        if (selector) return selectorTitle(selector[1]);
+        break;
+      }
+    }
+    return arrayName && !/^(ease|transform)$/i.test(arrayName) ? arrayName : "关键帧";
+  }
+
+  function scanWAAPIOffsets(file, params, itemName) {
+    const text = file.text;
+    const re = new RegExp("\\boffset\\s*:\\s*(" + NUM + ")(?![\\w.])", "g");
+    const groups = new Map();
+    let match;
+    while ((match = re.exec(text))) {
+      const raw = match[1];
+      const start = match.index + match[0].length - raw.length;
+      const tail = text.slice(start + raw.length);
+      if (!/^\s*[,}]/.test(tail) || hidden(file, start) || inComment(text, start) || skipMinified(text, start) || taken(params, file.name, start)) continue;
+      const value = Number(raw);
+      if (value < 0 || value > 1) continue;
+      const open = text.lastIndexOf("{", match.index);
+      const block = open >= 0 ? readBraceBlock(text, open) : null;
+      if (!block || !/\b(?:transform|opacity|easing|scale|translate|rotate)\s*:/.test(text.slice(block.bodyStart, block.bodyEnd))) continue;
+      const section = quotedFrameSection(text, match.index, itemName);
+      if (!groups.has(section)) groups.set(section, []);
+      groups.get(section).push({ raw, value, start });
+    }
+    for (const [section, stops] of groups) {
+      stops.forEach((stop, index) => addUnderstood(params, {
+        key: "segment:" + section + ":offset:" + index,
+        label: section + " offset 分段时间点 " + prettyRaw(stop.raw),
+        value: stop.value, unit: "ratio", role: "segment", group: "segment", section,
+        min: index ? stops[index - 1].value : 0,
+        max: index < stops.length - 1 ? stops[index + 1].value : 1,
+        step: 0.01, source: basename(file.name) + " · " + section + " offset",
+        notes: "WAAPI offset 按 0–1 写回，保持相邻关键帧顺序。",
+        binding: { file: file.name, start: stop.start, end: stop.start + stop.raw.length, original: stop.raw, kind: "number" },
+      }));
     }
   }
 
@@ -2534,7 +2596,7 @@
     }));
     const paramId = payload.paramId || "";
     const param = params.find((item) => item.key + "\u001f" + item.role === paramId);
-    if (!param || !param.marker) return { params: payload.params || [], moved: false, reason: "这一帧没有可写回的时间。" };
+    if (!param || !param.confirmed || param.role === "literal-candidate") return { params: payload.params || [], moved: false, reason: "这一帧没有可写回的时间。" };
     const local = localOf(param, params);
     if (!local || (local.localUnit !== "percent" && local.localUnit !== "ratio")) {
       return { params: payload.params || [], moved: false, reason: "这一帧的时间不是百分比或 0–1 分段，拖动不会写回。" };
@@ -2562,8 +2624,11 @@
     const old = Number(segment.value);
     const lower = others.filter((value) => value < old - 1e-9).pop();
     const upper = others.find((value) => value > old + 1e-9);
-    if (lower != null) next = Math.max(lower, next);
-    if (upper != null) next = Math.min(upper, next);
+    // Do not collapse adjacent stops: after a collapse both would match the
+    // same marker value and subsequent drags would incorrectly move them together.
+    const gap = unit === "percent" ? 0.001 : 0.00001;
+    if (lower != null) next = Math.max(lower + gap, next);
+    if (upper != null) next = Math.min(upper - gap, next);
     if (Math.abs(next - old) < 1e-9) return { params, moved: false, reason: "" };
     segment.value = next;
     for (const item of params) {
@@ -2684,6 +2749,9 @@
         value: typeof param.value === "number" ? param.value : null,
         paramId: param.key + "\u001f" + param.role,
         label: param.label || "",
+        draggable: !!param.confirmed && param.role !== "literal-candidate" && track.rangeKnown
+          && list.some(item => item.confirmed && item.group === "segment" && (item.section || "整体") === section
+            && item.unit === local.localUnit && Math.abs(Number(item.value) - Number(local.local)) < 1e-6),
       });
     }
     let duration = 0;
@@ -2779,6 +2847,17 @@
         scanScriptMotion(file, params, payload.name || "");
       }
       polishLabels(params, joined);
+      for (const param of params) {
+        if (param.type !== "number" || param.role === "literal-candidate") continue;
+        const initial = param.bindings.map(binding => NUM_RE.test(String(binding.original).trim()) ? Number(binding.original) : null).filter(value => value != null);
+        if (new Set(initial).size <= 1) continue;
+        // Several embedded components may all expose "duration" with different
+        // defaults. Without a component scope, do not silently unify them.
+        param.role = "literal-candidate";
+        param.confirmed = false;
+        param.notes = "同名参数对应多个不同初值（" + [...new Set(initial)].join("、") + "），尚未区分所属组件。默认不写回；勾选后会把这些位置统一为当前值。";
+        notices.push(param.key + " 存在不同初值，已移到待确认，避免存储时误改其它组件。");
+      }
       const found = [];
       for (const file of sources) found.push(...discoverLayers(file));
       const finished = finishLayers(found);
@@ -3222,48 +3301,119 @@ if (!window.__tunerLayerReady) {
 }
 window.__tunerSelect(payload.selectedLayerId || "");
 function tunerAnimations() {
-  const found = [];
-  function walk(root) {
-    if (!root) return;
+  const found = new Set();
+  tunerWalk(document, (root) => {
     if (typeof root.getAnimations === "function") {
-      try { root.getAnimations().forEach((item) => found.push(item)); } catch (error) {}
+      try { root.getAnimations().forEach(item => found.add(item)); } catch (error) {}
+    } else {
+      root.querySelectorAll("*").forEach(node => {
+        try { if (node.getAnimations) node.getAnimations().forEach(item => found.add(item)); } catch (error) {}
+      });
     }
-    if (!root.querySelectorAll) return;
-    root.querySelectorAll("*").forEach((node) => {
-      if (typeof node.getAnimations === "function") {
-        try { node.getAnimations().forEach((item) => found.push(item)); } catch (error) {}
-      }
-      if (node.shadowRoot) walk(node.shadowRoot);
-    });
-  }
-  walk(document);
-  return found;
-}
-window.__tunerSeek = (seconds) => {
-  const time = Math.max(0, Number(seconds) || 0);
-  const animations = tunerAnimations();
-  let moved = 0;
-  animations.forEach((animation) => {
-    try {
-      animation.pause();
-      animation.currentTime = time * 1000;
-      moved += 1;
-    } catch (error) {}
   });
-  if (!moved && payload.timeline && (payload.timeline.seek === "css" || payload.timeline.seek === "waapi")) {
-    const delay = (-time) + "s";
-    tunerNodes("*").forEach((node) => {
-      try {
-        const name = getComputedStyle(node).animationName;
-        if (name && name !== "none") {
-          node.style.animationPlayState = "paused";
-          node.style.animationDelay = delay;
-        }
-      } catch (error) {}
-    });
+  return [...found];
+}
+// The browser owns continuous playback. Swift only receives a low-frequency
+// clock update; animations run on their native browser clock between commands.
+if (window.__tunerTransportDispose) window.__tunerTransportDispose();
+const transport = { playing: false, time: 0, duration: 0, loop: false, frame: 0,
+  epoch: 0, base: 0, lastMessage: -Infinity, lastScan: -Infinity, animations: [] };
+function tunerNotify(force) {
+  const now = performance.now();
+  if (!force && now - transport.lastMessage < 100) return;
+  transport.lastMessage = now;
+  try { window.webkit.messageHandlers.tunerTransport.postMessage({ time: transport.time, playing: transport.playing, token: window.__tunerCommand || 0 }); } catch (error) {}
+}
+function tunerAlign(animation, time, play) {
+  try {
+    animation.pause();
+    animation.currentTime = time * 1000;
+    if (play) animation.play();
+  } catch (error) {}
+}
+function tunerDiscover(force) {
+  const now = performance.now();
+  if (!force && now - transport.lastScan < 250) return;
+  transport.lastScan = now;
+  const previous = new Set(transport.animations);
+  transport.animations = tunerAnimations();
+  transport.animations.forEach(animation => {
+    if (!previous.has(animation)) tunerAlign(animation, transport.time, transport.playing);
+  });
+}
+function tunerStop() {
+  if (transport.frame) cancelAnimationFrame(transport.frame);
+  transport.frame = 0;
+  transport.playing = false;
+}
+function tunerSetTime(time, play) {
+  transport.time = Math.max(0, Number(time) || 0);
+  transport.animations.forEach(animation => tunerAlign(animation, transport.time, play));
+}
+function tunerTick(now) {
+  if (!transport.playing) return;
+  let time = transport.base + Math.max(0, now - transport.epoch) / 1000;
+  const duration = transport.duration;
+  if (duration > 0 && time >= duration) {
+    if (transport.loop) {
+      time %= duration;
+      transport.base = time;
+      transport.epoch = now;
+      tunerSetTime(time, true);
+    } else {
+      tunerStop();
+      tunerSetTime(duration, false);
+      tunerNotify(true);
+      return;
+    }
   }
-  return moved;
+  transport.time = time;
+  tunerDiscover(false);
+  tunerNotify(false);
+  transport.frame = requestAnimationFrame(tunerTick);
+}
+window.__tunerSeek = seconds => {
+  tunerStop();
+  // Discovery aligns newly created/shadow DOM animations as well.
+  transport.time = Math.max(0, Number(seconds) || 0);
+  tunerDiscover(true);
+  tunerSetTime(transport.time, false);
+  tunerNotify(true);
+  return transport.animations.length;
 };
+window.__tunerPlay = options => {
+  tunerStop();
+  transport.duration = Math.max(0, Number(options.duration) || 0);
+  transport.loop = !!options.loop;
+  transport.time = Math.max(0, Number(options.time) || 0);
+  if (transport.duration && transport.time >= transport.duration) transport.time = 0;
+  tunerDiscover(true);
+  transport.playing = true;
+  tunerSetTime(transport.time, true);
+  transport.base = transport.time;
+  transport.epoch = performance.now();
+  tunerNotify(true);
+  transport.frame = requestAnimationFrame(tunerTick);
+};
+window.__tunerPause = () => {
+  if (transport.playing) {
+    let time = transport.base + Math.max(0, performance.now() - transport.epoch) / 1000;
+    if (transport.duration > 0) time = transport.loop ? time % transport.duration : Math.min(time, transport.duration);
+    transport.time = time;
+  }
+  tunerStop();
+  tunerDiscover(true);
+  tunerSetTime(transport.time, false);
+  tunerNotify(true);
+};
+window.__tunerSetLoop = loop => { transport.loop = !!loop; };
+window.__tunerRefresh = () => {
+  tunerStamp();
+  tunerPaint(payload.selectedLayerId || "");
+  tunerDiscover(true);
+};
+window.__tunerTransportDispose = () => tunerStop();
+
 `;
   }
 

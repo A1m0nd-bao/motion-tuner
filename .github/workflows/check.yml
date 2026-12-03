@@ -1,0 +1,31 @@
+name: Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - run: node tools/test-core.mjs
+      - run: node tools/test-preview.mjs
+      - if: github.event_name == 'workflow_dispatch'
+        run: node tools/test-site.mjs
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - run: xcodebuild -quiet -project MotionTuner.xcodeproj -scheme MotionTuner -configuration Debug -destination 'platform=macOS' -derivedDataPath DerivedData build
+      - run: ./tools/test-model.sh
+      - run: ./tools/test-pointer.sh
