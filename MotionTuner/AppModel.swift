@@ -570,6 +570,9 @@ final class AppModel: ObservableObject {
                 time: time
             ))
             guard result.moved else {
+                // onChanged may already have applied the final drag position.
+                // Commit must still refresh the preview when onEnded is a no-op.
+                if commit, result.reason.isEmpty { schedulePreview() }
                 if commit, !result.reason.isEmpty { status = result.reason }
                 return
             }
@@ -1027,7 +1030,9 @@ final class AppModel: ObservableObject {
                 guard let relative = joinRelative(file.relativePath, ref.path) else { continue }
                 if seen.contains(relative) { continue }
                 guardCount += 1
-                let address = try remoteURL(item: item, relative: relative, fetchPath: relative)
+                let query = ref.fetchPath.split(separator: "?", maxSplits: 1).dropFirst().first.map(String.init)
+                let fetchPath = relative + (query.map { "?" + $0 } ?? "")
+                let address = try remoteURL(item: item, relative: relative, fetchPath: fetchPath)
                 try await fetchFile(address, relative: relative, role: ref.role, into: &files, accessRoot: groupRoot, seen: &seen, warnings: &warnings)
             }
         }
@@ -1444,7 +1449,9 @@ final class AppModel: ObservableObject {
 
     private func roleFor(_ relative: String, suggested: String? = nil) -> String {
         let lower = relative.lowercased()
-        if lower.split(separator: "/").map(String.init).contains("vendor") || lower.hasSuffix("motion-components.js") || lower.hasSuffix("/motion.js") || lower == "motion.js" {
+        let name = (lower as NSString).lastPathComponent
+        let runtime = name.range(of: "^(?:motion(?:-\\d[\\d.]*)?|lottie(?:[-.][\\w.-]+)?)\\.js$", options: .regularExpression) != nil
+        if lower.split(separator: "/").map(String.init).contains("vendor") || lower.hasSuffix("motion-components.js") || runtime {
             return "vendor"
         }
         if suggested == "vendor" { return "vendor" }

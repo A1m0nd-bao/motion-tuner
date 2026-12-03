@@ -26,7 +26,7 @@
   function roleFor(path) {
     const name = basename(path).toLowerCase();
     const full = path.toLowerCase();
-    if (full.split("/").includes("vendor") || name === "motion-components.js" || name === "motion.js") return "vendor";
+    if (full.split("/").includes("vendor") || name === "motion-components.js" || /^(?:motion(?:-\d[\d.]*)?|lottie(?:[-.][\w.-]+)?)\.js$/.test(name)) return "vendor";
     if (name.endsWith(".html") || name.endsWith(".htm")) return "html";
     if (name.endsWith(".css")) return "style";
     if (name.endsWith(".js") || name.endsWith(".mjs")) return "script";
@@ -301,6 +301,9 @@
       if (!spec) return;
       const trimmed = spec.trim().replace(/&amp;/g, "&");
       if (!trimmed || isRemote(trimmed) || trimmed.startsWith("/")) return;
+      // A url(...) string inside a runtime bundle may contain JS concatenation.
+      // It is not a static dependency we can download.
+      if (/[+()`{}]/.test(trimmed)) return;
       if (trimmed.startsWith("#")) return;
       const path = stripQuery(trimmed);
       if (!path || path.endsWith("/")) return;
@@ -312,9 +315,9 @@
     };
     const patterns = [
       /(?:import\s+[^'"\n]*from\s*|import\s*)["'](\.[^"']+)["']/g,
-      /<(?:script|img|source|video|audio|link)\b[^>]*?\s(?:src|href)\s*=\s*["'](\.[^"']+)["']/gi,
-      /fetch\(\s*["'](\.[^"']+)["']/g,
-      /url\(\s*["']?(\.[^"')]+)["']?\s*\)/g,
+      /<(?:script|img|image|source|video|audio|link)\b[^>]*?\s(?:src|href|xlink:href)\s*=\s*["']([^"']+)["']/gi,
+      /fetch\(\s*["']([^"']+)["']/g,
+      /url\(\s*["']?([^"')]+)["']?\s*\)/g,
     ];
     for (const re of patterns) {
       let match;
@@ -1508,8 +1511,14 @@
   function pushTransform(params, file, spec) {
     const word = spec.unit === "px" ? "像素" : spec.unit === "deg" ? "度" : spec.unit === "percent" ? "%" : "";
     const shown = prettyRaw(spec.raw) + (word ? " " + word : "");
+    // Independent animations can share a section, offset and property. A label
+    // match is not evidence that their source literals should be linked.
+    const baseKey = "xf:" + spec.section + ":" + spec.where + ":" + spec.prop + ":" + (spec.axis || "") + ":" + spec.index;
+    let key = baseKey;
+    let occurrence = 1;
+    while (findParam(params, key, "transform")) key = baseKey + ":" + (++occurrence);
     addUnderstood(params, {
-      key: "xf:" + spec.section + ":" + spec.where + ":" + spec.prop + ":" + (spec.axis || "") + ":" + spec.index,
+      key,
       label: spec.section + " · " + spec.where + " · " + transformTitle(spec.prop, spec.axis) + " " + shown,
       value: spec.value,
       unit: spec.unit || "unitless",
@@ -2779,6 +2788,17 @@
         scanScriptMotion(file, params, payload.name || "");
       }
       polishLabels(params, joined);
+      for (const param of params) {
+        if (param.type !== "number" || param.role === "literal-candidate") continue;
+        const initial = param.bindings.map(binding => NUM_RE.test(String(binding.original).trim()) ? Number(binding.original) : null).filter(value => value != null);
+        if (new Set(initial).size <= 1) continue;
+        // Several embedded components may all expose "duration" with different
+        // defaults. Without a component scope, do not silently unify them.
+        param.role = "literal-candidate";
+        param.confirmed = false;
+        param.notes = "同名参数对应多个不同初值（" + [...new Set(initial)].join("、") + "），尚未区分所属组件。默认不写回；勾选后会把这些位置统一为当前值。";
+        notices.push(param.key + " 存在不同初值，已移到待确认，避免存储时误改其它组件。");
+      }
       const found = [];
       for (const file of sources) found.push(...discoverLayers(file));
       const finished = finishLayers(found);

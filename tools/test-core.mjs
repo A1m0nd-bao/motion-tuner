@@ -1,9 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
-const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const corePath = path.join(root, "Core", "TunerCore.js");
 const source = fs.readFileSync(corePath, "utf8");
 const sandbox = {};
@@ -11,7 +12,7 @@ vmRun(source, sandbox);
 const TunerCore = sandbox.TunerCore;
 if (!TunerCore) throw new Error("TunerCore 没有挂到全局");
 
-const research = "/tmp/motion-research";
+const research = process.env.MOTION_TUNER_SAMPLES || "/tmp/motion-research";
 let failed = 0;
 function check(name, cond, detail) {
   if (cond) console.log("  ok  " + name);
@@ -244,6 +245,23 @@ check("refs", refs.map((item) => item.path).sort().join(",") === "../vendor/moti
 
 }
 console.log(live ? "live samples" : "skip live samples");
+
+console.log("local dependencies");
+const localRefs = TunerCore.collectReferences(`<img src="assets/avatar.png">
+<script src="assets/motion-11.18.0.js?v=2&amp;build=3#entry"></script>
+<script src="assets/app.js"></script><link href="styles/theme.css" rel="stylesheet">
+<svg><image href="artwork.svg#icon"/><image xlink:href="images/second.svg"/></svg>
+<style>.a{background:url(images/bg.png)} .b{fill:url(#gradient)}</style>
+<script>fetch('config.json'); import { animate } from 'motion';</script>
+<img src="https://example.com/a.png"><img src="//example.com/b.png">
+<img src="data:image/png;base64,AA"><img src="/shared/c.png"><a href="docs.html">help</a>`);
+check("bare local asset paths included", ["assets/avatar.png", "assets/motion-11.18.0.js", "assets/app.js", "styles/theme.css", "artwork.svg", "images/second.svg", "images/bg.png", "config.json"].every(name => localRefs.some(ref => ref.path === name)), JSON.stringify(localRefs));
+check("dependency version retained and fragment removed", localRefs.find(ref => ref.path === "assets/motion-11.18.0.js")?.fetchPath === "assets/motion-11.18.0.js?v=2&build=3");
+check("remote, root, fragment, package and anchor excluded", localRefs.length === 8, JSON.stringify(localRefs));
+check("local dependency roles", localRefs.find(ref => ref.path === "assets/app.js")?.role === "script" && localRefs.find(ref => ref.path === "styles/theme.css")?.role === "style");
+check("versioned Motion runtime stays vendor", localRefs.find(ref => ref.path === "assets/motion-11.18.0.js")?.role === "vendor");
+const runtimeRefs = TunerCore.collectReferences(`<script src="assets/lottie.min.js"></script><script src="assets/lottie-web.js"></script><script>const fill='url('+getLocationHref()+'#gradient)';</script>`);
+check("Lottie runtimes stay vendor and dynamic URLs are skipped", runtimeRefs.length === 2 && runtimeRefs.every(ref => ref.role === "vendor"));
 
 console.log("inline rules");
 const inline = TunerCore.analyzeItem({
@@ -691,9 +709,32 @@ const draggedSegment = dragged.params.find((item) => item.group === "segment" &&
 const draggedMarker = dragged.params.find((item) => item.key + "\u001f" + item.role === dragFrame.paramId);
 check("drag moves the percent stop", dragged.moved && draggedSegment && draggedMarker && draggedMarker.marker && Math.abs(draggedMarker.marker.value - 50) < 0.001, JSON.stringify({ moved: dragged.moved, reason: dragged.reason, segment: draggedSegment && draggedSegment.value, marker: draggedMarker && draggedMarker.marker }));
 const draggedWrite = TunerCore.applyEdits({ analysis: Object.assign({}, dragItem, { params: dragged.params }), files: [{ name: "drag.html", role: "html", text: dragSource }] });
+const dragEnded = TunerCore.retargetKeyframe({ params: dragged.params, links: dragItem.timelineLinks, paramId: dragFrame.paramId, time: 0.5 });
+check("drag release at last position is a no-op", !dragEnded.moved && dragEnded.reason === "");
 check("drag writes the percent", draggedWrite.files[0].text.includes("50%") && !draggedWrite.files[0].text.includes("18%"), draggedWrite.files[0].text.match(/keyframes nudge\{[^}]+\}/)?.[0]);
 const refused = TunerCore.retargetKeyframe({ params: dragItem.params, links: dragItem.timelineLinks, paramId: "missing\u001ftransform", time: 0.2 });
 check("drag without a stop does not invent one", refused.moved === false && /不会写回|没有/.test(refused.reason));
+
+const independentFrames = `<script>
+k('.star', [{transform:'scale(.2)',offset:0},{transform:'scale(2.1)',offset:.225}]);
+k('.ring', [{transform:'scale(.1)',offset:0},{transform:'scale(1.4)',offset:.225}]);
+k('.dot', [{transform:'scale(.2)',offset:0}]);
+</script>`;
+const independentFiles = [{ name: "independent.html", role: "html", text: independentFrames }];
+const independentAnalysis = TunerCore.analyzeItem({ id: "independent", files: independentFiles });
+const independentScales = independentAnalysis.params.filter(param => param.role === "transform");
+check("same offset transforms stay independent even with equal values", independentScales.length === 5 && independentScales.every(param => param.bindings.length === 1));
+check("untouched keyframes save without changes", TunerCore.applyEdits({ analysis: independentAnalysis, files: independentFiles }).files[0].text === independentFrames);
+independentScales.find(param => param.value === 0.1).value = 0.3;
+const independentEdit = TunerCore.applyEdits({ analysis: independentAnalysis, files: independentFiles }).files[0].text;
+check("editing ring leaves other animations intact", independentEdit.includes("k('.ring', [{transform:'scale(.3)'") && independentEdit.includes("k('.star', [{transform:'scale(.2)'") && independentEdit.includes("k('.dot', [{transform:'scale(.2)'"));
+const mixedDefaults = `<script>class A extends HTMLElement { get d(){return Number(this.getAttribute('duration')) || 0.18} }
+class B extends HTMLElement { get d(){return Number(this.getAttribute('duration')) || 0.76} }</script>`;
+const mixedFiles = [{ name: "mixed.html", role: "html", text: mixedDefaults }];
+const mixedAnalysis = TunerCore.analyzeItem({ id: "mixed-defaults", files: mixedFiles });
+const mixedDuration = mixedAnalysis.params.find(param => param.key === "duration");
+check("conflicting component defaults require confirmation", mixedDuration?.role === "literal-candidate" && !mixedDuration.confirmed && mixedDuration.notes.includes("统一"));
+check("mixed component defaults save unchanged", TunerCore.applyEdits({ analysis: mixedAnalysis, files: mixedFiles }).files[0].text === mixedDefaults);
 
 const classed = TunerCore.analyzeItem({
   id: "classed",
