@@ -17,8 +17,16 @@ final class AppModel: ObservableObject {
     @Published var inspectorOverride = "auto"
     @Published var showTimeline = true
     @Published var timelineHeight: Double = 220
-    @Published var playhead: Double = 0
-    @Published var isPlaying = false
+    let playback = PlaybackClock()
+    var playhead: Double {
+        get { playback.time }
+        set { playback.time = newValue }
+    }
+    var isPlaying: Bool {
+        get { playback.playing }
+        set { playback.playing = newValue }
+    }
+    @Published var timelineFeedback = "选中菱形查看数值，拖动实心菱形改时间。"
     @Published var loopPlayback = true
     @Published var framesPerSecond = 30
     @Published var timelineZoom: Double = 140
@@ -42,7 +50,6 @@ final class AppModel: ObservableObject {
     private var selectionTicket = 0
     private var pendingSelectionID: String?
     private var busyCount = 0
-    private var playTimer: Timer?
     private var keyMonitor: Any?
     private var paramBaselines: [String: ParamValue] = [:]
     private var layerBaselines: [String: LayerBaseline] = [:]
@@ -66,7 +73,7 @@ final class AppModel: ObservableObject {
         return windowWidth >= 1024
     }
 
-    init() {
+    init(loadCatalogs: Bool = true) {
         var loaded: TunerEngine?
         do {
             loaded = try TunerEngine()
@@ -86,8 +93,10 @@ final class AppModel: ObservableObject {
         }
         let storedFPS = UserDefaults.standard.integer(forKey: framesPerSecondKey)
         if [24, 30, 60].contains(storedFPS) { framesPerSecond = storedFPS }
-        _ = ensureWorkFolder()
-        Task { await refreshCatalogs() }
+        if loadCatalogs {
+            _ = ensureWorkFolder()
+            Task { await refreshCatalogs() }
+        }
     }
 
     var workFolderDisplay: String {
@@ -278,6 +287,7 @@ final class AppModel: ObservableObject {
             doc.dirty = true
             refreshTimeline(&doc)
         }
+        focusEditedKeyframe(id)
         schedulePreview()
     }
 
@@ -430,7 +440,10 @@ final class AppModel: ObservableObject {
 
     func replay() {
         previewGeneration += 1
+        stopPlayback()
+        playhead = 0
         rebuildPreview()
+        if document?.analysis.timeline.seek != "none", (document?.analysis.timeline.duration ?? 0) > 0 { startPlayback() }
     }
 
     func toggleLibrary() {
@@ -462,7 +475,6 @@ final class AppModel: ObservableObject {
         guard [24, 30, 60].contains(fps) else { return }
         framesPerSecond = fps
         UserDefaults.standard.set(fps, forKey: framesPerSecondKey)
-        if isPlaying { startPlayback() }
     }
 
     func toggleTimecode() {
@@ -471,6 +483,7 @@ final class AppModel: ObservableObject {
 
     func toggleLoop() {
         loopPlayback.toggle()
+        if isPlaying { sendTransport("window.__tunerSetLoop && window.__tunerSetLoop(\(loopPlayback))") }
     }
 
     func togglePlayback() {
@@ -502,6 +515,9 @@ final class AppModel: ObservableObject {
         focusSection = section
         focusParamID = paramID
         if let time { seek(to: time, pause: true) }
+        if let time {
+            timelineFeedback = String(format: "选中关键帧 %.3f 秒 · 实心菱形可拖动；空心菱形只供定位。", time)
+        }
         if let doc = document {
             let matches = layers(matching: section, in: doc.analysis)
             if matches.count == 1 {
@@ -573,7 +589,10 @@ final class AppModel: ObservableObject {
                 // onChanged may already have applied the final drag position.
                 // Commit must still refresh the preview when onEnded is a no-op.
                 if commit, result.reason.isEmpty { schedulePreview() }
-                if commit, !result.reason.isEmpty { status = result.reason }
+                if commit, !result.reason.isEmpty {
+                    status = result.reason
+                    timelineFeedback = result.reason
+                }
                 return
             }
             doc.analysis.params = result.params
@@ -581,12 +600,31 @@ final class AppModel: ObservableObject {
             refreshTimeline(&doc)
             document = doc
             if commit {
-                status = "关键帧时间已改。存储后写回分段。"
+                focusEditedKeyframe(paramID)
+                timelineFeedback = String(format: "关键帧已移到 %.3f 秒 · 预览已暂停在这一帧，存储后写回。", playhead)
+                status = timelineFeedback
                 schedulePreview()
             }
         } catch {
             if commit { errorMessage = "关键帧没有移动：\(error.localizedDescription)" }
         }
+    }
+
+    func keyframeTimeRange(_ paramID: String) -> ClosedRange<Double>? {
+        guard let analysis = document?.analysis,
+              let track = analysis.timeline.tracks.first(where: { $0.properties.flatMap(\.keyframes).contains { $0.paramId == paramID } }),
+              let frame = track.properties.flatMap(\.keyframes).first(where: { $0.paramId == paramID }),
+              frame.draggable == true, let local = frame.local,
+              let start = track.start, let end = track.end, end > start else { return nil }
+        let stops = analysis.params.filter {
+            $0.confirmed && $0.meaningGroup == "segment" && ($0.section ?? "整体") == track.label && $0.unit == frame.localUnit
+        }.compactMap { $0.value.number }
+        let scale: Double = frame.localUnit == "percent" ? 100 : 1
+        let gap = frame.localUnit == "percent" ? 0.001 : 0.00001
+        let lower = stops.filter { $0 < local - 0.000000001 }.max().map { $0 + gap } ?? 0
+        let upper = stops.filter { $0 > local + 0.000000001 }.min().map { $0 - gap } ?? scale
+        guard lower <= upper else { return nil }
+        return (start + lower / scale * (end - start))...(start + upper / scale * (end - start))
     }
 
     func save() {
@@ -720,6 +758,7 @@ final class AppModel: ObservableObject {
     }
 
     private func schedulePreview() {
+        stopPlayback()
         previewGeneration += 1
         let generation = previewGeneration
         Task { @MainActor in
@@ -735,6 +774,7 @@ final class AppModel: ObservableObject {
         activePreviewStates = [:]
         focusParamID = ""
         focusSection = ""
+        timelineFeedback = "选中菱形查看数值，拖动实心菱形改时间。"
         inspectorTab = "properties"
         captureBaselines(document)
         self.document = document
@@ -778,33 +818,42 @@ final class AppModel: ObservableObject {
     }
 
     private func startPlayback() {
-        guard document != nil else { return }
-        isPlaying = true
-        playTimer?.invalidate()
-        let interval = 1 / Double(framesPerSecond)
-        playTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.advanceFrame() }
+        guard let timeline = document?.analysis.timeline else { return }
+        guard timeline.seek != "none", timeline.duration > 0 else {
+            timelineFeedback = "这条动效按自身交互播放，暂不支持时间轴播放或定位。"
+            return
         }
+        if playhead >= timeline.duration { playhead = 0 }
+        isPlaying = true
+        sendTransport("window.__tunerPlay && window.__tunerPlay({time:\(playhead),duration:\(timeline.duration),loop:\(loopPlayback)})")
     }
 
     private func stopPlayback() {
+        guard isPlaying else { return }
         isPlaying = false
-        playTimer?.invalidate()
-        playTimer = nil
+        sendTransport("window.__tunerPause && window.__tunerPause()")
     }
 
-    private func advanceFrame() {
-        guard isPlaying else { return }
-        let duration = max(0, document?.analysis.timeline.duration ?? 0)
-        var next = playhead + 1 / Double(framesPerSecond)
-        if duration > 0, next >= duration - 0.0001 {
-            if loopPlayback { next = 0 } else {
-                next = duration
-                stopPlayback()
-            }
-        }
-        playhead = next
-        pushSeek()
+    func receivePlayback(time: Double, playing: Bool, token: Int) {
+        guard token == transportToken, time.isFinite, time >= 0 else { return }
+        playback.time = time
+        playback.playing = playing
+    }
+
+    private func sendTransport(_ source: String) {
+        transportToken += 1
+        transportScript = "window.__tunerCommand = \(transportToken); " + source
+    }
+
+    private func focusEditedKeyframe(_ id: String) {
+        guard let doc = document,
+              let frame = doc.analysis.timeline.tracks.flatMap(\.properties).flatMap(\.keyframes).first(where: { $0.paramId == id }),
+              let time = frame.time else { return }
+        stopPlayback()
+        focusParamID = id
+        focusSection = doc.analysis.params.first(where: { $0.id == id })?.section ?? ""
+        seek(to: time, pause: true)
+        timelineFeedback = String(format: "正在查看 %.3f 秒的关键帧 · 修改 x/y 后停在这一帧对照。", time)
     }
 
     private func pushSeek() {
@@ -812,8 +861,7 @@ final class AppModel: ObservableObject {
             transportScript = ""
             return
         }
-        transportToken += 1
-        transportScript = "window.__tunerSeek && window.__tunerSeek(\(playhead))"
+        sendTransport("window.__tunerSeek && window.__tunerSeek(\(playhead))")
     }
 
     private static func textIsFocused(_ event: NSEvent) -> Bool {
@@ -1234,6 +1282,7 @@ final class AppModel: ObservableObject {
             doc.previewURL = appendingRelative(doc.primaryRelative, to: temp)
             doc.previewScript = (try? engine.previewScript(doc.analysis, tag: doc.componentTag, selectedLayerID: doc.selectedLayerID ?? "")) ?? ""
             doc.previewToken += 1
+            pushSeek()
             document = doc
             if let stalePreview {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) {

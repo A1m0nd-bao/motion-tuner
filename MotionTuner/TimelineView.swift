@@ -15,6 +15,9 @@ struct TimelineView: View {
     @State private var expanded: Set<String> = []
     @State private var zoomMonitor: Any?
     @State private var dragKeyframe: String?
+    @State private var dragTime: Double?
+    @State private var dragOrigin: Double?
+    @State private var dragBounds: ClosedRange<Double>?
 
     private let nameWidth: CGFloat = 188
     private let rulerHeight: CGFloat = 22
@@ -23,6 +26,13 @@ struct TimelineView: View {
     var body: some View {
         VStack(spacing: 0) {
             transport
+            Text(dragFeedback ?? model.timelineFeedback)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(dragKeyframe == nil ? EditorChrome.muted : Color.accentColor)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10)
+                .frame(height: 24)
+                .accessibilityIdentifier("timeline-feedback")
             Rectangle().fill(EditorChrome.line).frame(height: 1)
             if let document = model.document {
                 tracks(document.analysis.timeline)
@@ -43,7 +53,7 @@ struct TimelineView: View {
     private var transport: some View {
         ScrollView(.horizontal) {
         HStack(spacing: 8) {
-            transportButton(model.isPlaying ? "pause.fill" : "play.fill", help: "播放 / 暂停（空格）") {
+            TimelinePlayButton(clock: model.playback, enabled: model.document != nil) {
                 model.togglePlayback()
             }
             transportButton("backward.end.fill", help: "回到开头（Home）") {
@@ -74,7 +84,7 @@ struct TimelineView: View {
                     .foregroundStyle(EditorChrome.muted)
                     .lineLimit(1)
             }
-            Text("帧率")
+            Text("步进帧率")
                 .font(.caption2)
                 .foregroundStyle(EditorChrome.muted)
             Picker("帧率", selection: Binding(get: { model.framesPerSecond }, set: { model.setFrameRate($0) })) {
@@ -85,6 +95,7 @@ struct TimelineView: View {
             .pickerStyle(.segmented)
             .frame(width: 120)
             .labelsHidden()
+            .help("用于逐帧步长和时间码。连续播放跟随预览页的原生刷新率。")
             Text("缩放")
                 .font(.caption2)
                 .foregroundStyle(EditorChrome.muted)
@@ -101,24 +112,14 @@ struct TimelineView: View {
     }
 
     private var timecode: some View {
-        Button {
-            model.toggleTimecode()
-        } label: {
-            Text(timecodeText)
-                .font(.system(size: 12, weight: .medium, design: .monospaced))
-                .foregroundStyle(EditorChrome.text)
-                .lineLimit(1)
-                .fixedSize()
-        }
-        .buttonStyle(.borderless)
-        .help("切换时间码：00:00:00:00 或 秒.毫秒")
+        TimelineTimecode(clock: model.playback, duration: model.document?.analysis.timeline.duration ?? 0,
+                         fps: model.framesPerSecond, usesFrames: model.timecodeUsesFrames,
+                         toggle: model.toggleTimecode)
     }
 
-    private var timecodeText: String {
-        let duration = model.document?.analysis.timeline.duration ?? 0
-        let current = formatTime(model.playhead)
-        let total = formatTime(duration)
-        return current + " / " + total
+    private var dragFeedback: String? {
+        guard let origin = dragOrigin, let time = dragTime, dragKeyframe != nil else { return nil }
+        return String(format: "关键帧 %.3f → %.3f 秒 · 松开更新预览", origin, time)
     }
 
     private func tracks(_ timeline: MotionTimeline) -> some View {
@@ -169,16 +170,21 @@ struct TimelineView: View {
             playheadLine(height: rulerHeight + bodyHeight, canvas: canvas, duration: duration)
         }
         .contentShape(Rectangle())
-        .gesture(
+        .highPriorityGesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { value in
                     let time = timeAt(value.location.x, duration: duration, canvas: canvas)
                     let active: String
                     if let current = dragKeyframe {
                         active = current
-                    } else if let hit = nearestKeyframe(rows: rows, duration: duration, canvas: canvas, at: value.startLocation) {
+                    } else if let hit = nearestKeyframe(rows: rows, duration: duration, canvas: canvas, at: value.startLocation),
+                              let bounds = model.keyframeTimeRange(hit.paramID) {
                         active = hit.paramID
                         dragKeyframe = hit.paramID
+                        dragOrigin = hit.time
+                        dragTime = hit.time
+                        dragBounds = bounds
+                        model.focusTimeline(section: hit.section, paramID: hit.paramID, time: hit.time)
                     } else {
                         active = ""
                         dragKeyframe = ""
@@ -186,15 +192,24 @@ struct TimelineView: View {
                     if active.isEmpty {
                         model.seek(to: time, pause: true)
                     } else {
-                        model.moveKeyframe(paramID: active, to: time, commit: false)
+                        // Paint a local drag guide; parse and rebuild once on release.
+                        // Repeated JSCore round trips during mouse movement block dragging.
+                        let bounds = dragBounds ?? 0...duration
+                        dragTime = min(bounds.upperBound, max(bounds.lowerBound, time))
                     }
                 }
                 .onEnded { value in
                     let dragged = dragKeyframe
+                    let target = dragTime
+                    let original = dragOrigin
                     dragKeyframe = nil
+                    dragTime = nil
+                    dragOrigin = nil
+                    dragBounds = nil
                     if let dragged, !dragged.isEmpty {
-                        let time = timeAt(value.location.x, duration: duration, canvas: canvas)
-                        model.moveKeyframe(paramID: dragged, to: time, commit: true)
+                        if let target, let original, abs(target - original) > 0.000001 {
+                            model.moveKeyframe(paramID: dragged, to: target, commit: true)
+                        }
                         return
                     }
                     if let hit = nearestKeyframe(rows: rows, duration: duration, canvas: canvas, at: value.location) {
@@ -246,9 +261,11 @@ struct TimelineView: View {
             bar(row, width: width, duration: duration)
             ForEach(Array(row.keyframes.enumerated()), id: \.offset) { _, frame in
                 if let time = frame.time {
-                    diamond
-                        .position(x: 8 + CGFloat(time / duration) * (width - 16), y: rowHeight / 2)
-                        .help(frame.label.isEmpty ? "拖动改这一帧的时间" : frame.label + " · 拖动改时间")
+                    let active = model.focusParamID == frame.paramId || dragKeyframe == frame.paramId
+                    let displayed = dragKeyframe == frame.paramId ? (dragTime ?? time) : time
+                    diamond(writable: frame.draggable == true, active: active)
+                        .position(x: 8 + CGFloat(displayed / duration) * (width - 16), y: rowHeight / 2)
+                        .help(frame.label + (frame.draggable == true ? " · 拖动改时间" : " · 只供定位，没有可写回的时间点"))
                         .allowsHitTesting(false)
                 }
             }
@@ -289,10 +306,11 @@ struct TimelineView: View {
         }
     }
 
-    private var diamond: some View {
+    private func diamond(writable: Bool, active: Bool) -> some View {
         Rectangle()
-            .fill(Color.white.opacity(0.92))
-            .frame(width: 7, height: 7)
+            .fill(active ? Color.accentColor : (writable ? Color.white.opacity(0.92) : Color.clear))
+            .overlay(Rectangle().stroke(active ? Color.accentColor : EditorChrome.muted, lineWidth: 1))
+            .frame(width: active ? 10 : 8, height: active ? 10 : 8)
             .rotationEffect(.degrees(45))
     }
 
@@ -320,13 +338,7 @@ struct TimelineView: View {
     }
 
     private func playheadLine(height: CGFloat, canvas: CGFloat, duration: Double) -> some View {
-        let span = canvas - 16
-        let x = 8 + CGFloat(model.playhead / max(duration, 0.0001)) * span
-        return Rectangle()
-            .fill(EditorChrome.playhead)
-            .frame(width: 1, height: height)
-            .offset(x: x)
-            .allowsHitTesting(false)
+        TimelinePlayhead(clock: model.playback, height: height, canvas: canvas, duration: duration, loop: model.loopPlayback)
     }
 
     private func rows(for timeline: MotionTimeline) -> [TimelineRow] {
@@ -389,21 +401,6 @@ struct TimelineView: View {
         .help(help)
     }
 
-    private func formatTime(_ seconds: Double) -> String {
-        let value = max(0, seconds)
-        if !model.timecodeUsesFrames {
-            return String(format: "%.3f", value)
-        }
-        let fps = max(1, model.framesPerSecond)
-        let total = Int((value * Double(fps)).rounded())
-        let frames = total % fps
-        let whole = total / fps
-        let ss = whole % 60
-        let mm = (whole / 60) % 60
-        let hh = whole / 3600
-        return String(format: "%02d:%02d:%02d:%02d", hh, mm, ss, frames)
-    }
-
     private func shortTime(_ seconds: Double) -> String {
         if seconds < 10 { return String(format: "%.1f", seconds) }
         return String(format: "%.0f", seconds)
@@ -438,7 +435,7 @@ struct TimelineView: View {
                 guard let time = frame.time else { continue }
                 let x = 8 + CGFloat(time / duration) * span
                 let distance = hypot(x - point.x, y - point.y)
-                if distance <= 8, best == nil || distance < best!.distance {
+                if distance <= 12, best == nil || distance < best!.distance {
                     best = (row.section, frame.paramId, time, distance)
                 }
             }
@@ -484,4 +481,68 @@ private struct TimelineRow: Identifiable {
     var keyframes: [TimelineKeyframe]
     var paramID: String
     var expandable: Bool
+}
+
+private struct TimelinePlayButton: View {
+    @ObservedObject var clock: PlaybackClock
+    var enabled: Bool
+    var toggle: () -> Void
+
+    var body: some View {
+        Button(action: toggle) {
+            Image(systemName: clock.playing ? "pause.fill" : "play.fill")
+                .frame(width: 16)
+        }
+        .buttonStyle(.borderless)
+        .disabled(!enabled)
+        .help("播放 / 暂停（空格）")
+    }
+}
+
+private struct TimelineTimecode: View {
+    @ObservedObject var clock: PlaybackClock
+    var duration: Double
+    var fps: Int
+    var usesFrames: Bool
+    var toggle: () -> Void
+
+    var body: some View {
+        Button(action: toggle) {
+            Text(format(clock.time) + " / " + format(duration))
+                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                .foregroundStyle(EditorChrome.text)
+                .lineLimit(1)
+                .fixedSize()
+        }
+        .buttonStyle(.borderless)
+        .help("切换时间码：00:00:00:00 或 秒.毫秒")
+    }
+
+    private func format(_ seconds: Double) -> String {
+        let value = max(0, seconds)
+        guard usesFrames else { return String(format: "%.3f", value) }
+        let rate = max(1, fps)
+        let total = Int((value * Double(rate)).rounded())
+        let whole = total / rate
+        return String(format: "%02d:%02d:%02d:%02d", whole / 3600, (whole / 60) % 60, whole % 60, total % rate)
+    }
+}
+
+private struct TimelinePlayhead: View {
+    @ObservedObject var clock: PlaybackClock
+    var height: CGFloat
+    var canvas: CGFloat
+    var duration: Double
+    var loop: Bool
+
+    var body: some View {
+        SwiftUI.TimelineView(.animation(minimumInterval: 1 / 60, paused: !clock.playing)) { context in
+            let time = clock.displayTime(at: context.date, duration: duration, loop: loop)
+            Rectangle()
+                .fill(EditorChrome.playhead)
+                .frame(width: 1, height: height)
+                .offset(x: 8 + CGFloat(time / max(duration, 0.0001)) * (canvas - 16))
+        }
+        .allowsHitTesting(false)
+    }
 }

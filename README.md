@@ -35,7 +35,10 @@ xcodebuild -project MotionTuner.xcodeproj -scheme MotionTuner -destination 'plat
 
 ```bash
 node tools/test-core.mjs
+node tools/test-preview.mjs
 ```
+
+`test-preview.mjs` 检查 CSS / Motion / WAAPI 关键帧写回，以及浏览器播放时钟、暂停、循环和延迟创建动画。macOS 上还可以运行 `./tools/test-model.sh`，检查真实 JavaScriptCore → AppModel → 临时预览 → 保存的完整路径，并确认播放时钟不会触发整个文档刷新。
 
 旧版真实样本可用 `MOTION_TUNER_SAMPLES=/path/to/samples node tools/test-core.mjs` 指定；没有样本时只跑内联规则。
 
@@ -91,7 +94,9 @@ GitHub Actions 在 PR 和 main 提交上运行规则测试与 macOS 构建。手
 
 预览页面里的 Motion 运行时从 jsDelivr 加载，本机需要能访问外网。已经随条目下载的 `vendor` 脚本则在本地打开，不会改写。
 
-时间轴在窗口底部，可以查看和定位；有可写回的百分比或 0–1 分段时间点时，可以拖动关键帧改时间，其它帧会说明不能写回。拖动后松开鼠标会刷新预览，存储后才写回源文件。总时长只有在能关联到主时长参数时才可编辑。空格播放或暂停，左右方向键逐帧，Shift 加方向键跳 10 帧，Home 回到开头，End 到结尾。正在输入文字时这些键不拦截。⌘ 滚轮或触控板捏合缩放时间轴。帧率可选 24、30、60。定位不到的条目会标「仅可预览播放，不支持定位」。
+时间轴在窗口底部，可以查看和定位。实心菱形有可写回的 CSS 百分比、Motion `times` 或 WAAPI `offset`，可拖动改时间；空心菱形只供定位。选中后菱形高亮，拖动时显示原时间 → 新时间，松开后刷新预览，相邻时间点不会被合并。存储后才写回源文件。选中关键帧再改 x/y、缩放等数值，预览会暂停在该帧，方便比较。总时长只有在能关联到主时长参数时才可编辑。
+
+连续播放由预览页自己的动画时钟处理，不再由 App 每一帧调用定位。暂停、循环和跳转仍由时间轴控制。空格播放或暂停，左右方向键逐帧，Shift 加方向键跳 10 帧，Home 回到开头，End 到结尾。正在输入文字时这些键不拦截。⌘ 滚轮或触控板捏合缩放时间轴。步进帧率可选 24、30、60，只影响逐帧步长和时间码。定位不到的条目会标「仅可预览播放，不支持定位」。
 
 ## 第一版不做什么
 

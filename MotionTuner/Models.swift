@@ -1,4 +1,21 @@
 import Foundation
+import Combine
+
+// Only the timecode, play button and playhead observe the continuous clock.
+// The library, inspector and document model do not invalidate on every tick.
+final class PlaybackClock: ObservableObject {
+    @Published var time: Double = 0 {
+        didSet { anchoredAt = Date() }
+    }
+    @Published var playing = false
+    private var anchoredAt = Date()
+
+    func displayTime(at date: Date, duration: Double, loop: Bool) -> Double {
+        let current = time + (playing ? max(0, date.timeIntervalSince(anchoredAt)) : 0)
+        guard duration > 0 else { return current }
+        return loop && playing ? current.truncatingRemainder(dividingBy: duration) : min(current, duration)
+    }
+}
 
 struct ParamValue: Codable, Equatable {
     var number: Double?
@@ -236,6 +253,7 @@ struct TimelineKeyframe: Codable, Equatable, Identifiable {
     var value: Double?
     var paramId: String
     var label: String
+    var draggable: Bool?
     var id: String { paramId }
 }
 

@@ -24,6 +24,7 @@ struct PreviewPane: View {
                     stateScript: document.previewStateScript,
                     transportToken: model.transportToken,
                     transportScript: model.transportScript,
+                    onPlayback: { model.receivePlayback(time: $0, playing: $1, token: $2) },
                     onSelectLayer: { model.selectLayer($0) }
                     )
                 }
@@ -74,6 +75,7 @@ struct PreviewWebView: NSViewRepresentable {
     var stateScript: String
     var transportToken: Int
     var transportScript: String
+    var onPlayback: (Double, Bool, Int) -> Void
     var onSelectLayer: (String) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -82,6 +84,7 @@ struct PreviewWebView: NSViewRepresentable {
         let configuration = WKWebViewConfiguration()
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
         configuration.userContentController.add(context.coordinator, name: "tunerLayer")
+        configuration.userContentController.add(context.coordinator, name: "tunerTransport")
         configuration.setURLSchemeHandler(context.coordinator.files, forURLScheme: "tuner")
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
@@ -93,6 +96,7 @@ struct PreviewWebView: NSViewRepresentable {
     func updateNSView(_ webView: WKWebView, context: Context) {
         context.coordinator.script = script
         context.coordinator.onSelect = onSelectLayer
+        context.coordinator.onPlayback = onPlayback
         context.coordinator.files.root = accessRoot
         context.coordinator.webView = webView
         context.coordinator.stateScript = stateScript
@@ -105,6 +109,7 @@ struct PreviewWebView: NSViewRepresentable {
         context.coordinator.transportToken = transportToken
         guard let accessRoot else { return }
         if context.coordinator.token != token {
+            context.coordinator.ready = false
             context.coordinator.token = token
             let encoded = relativePath.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? relativePath
             guard let url = URL(string: "tuner://local/" + encoded) else { return }
@@ -128,32 +133,36 @@ struct PreviewWebView: NSViewRepresentable {
         var transportToken = 0
         var transportScript = ""
         var onSelect: (String) -> Void = { _ in }
+        var onPlayback: (Double, Bool, Int) -> Void = { _, _, _ in }
+        var ready = false
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            ready = true
             evaluate(script, on: webView)
             highlight(selectedLayerID, on: webView)
             evaluate(stateScript, on: webView)
             evaluate(transportScript, on: webView)
-            let current = script
-            let selected = selectedLayerID
-            let transport = transportScript
-            let state = stateScript
+            let navigationToken = token
             for delay in [0.55, 1.4] {
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak webView] in
-                    guard let webView else { return }
-                    webView.evaluateJavaScript(current, completionHandler: nil)
-                    self?.highlight(selected, on: webView)
-                    if !state.isEmpty {
-                        webView.evaluateJavaScript(state, completionHandler: nil)
-                    }
-                    if !transport.isEmpty {
-                        webView.evaluateJavaScript(transport, completionHandler: nil)
-                    }
+                    guard let self, let webView, self.token == navigationToken, self.ready else { return }
+                    // Discover late/shadow DOM elements without replaying the
+                    // document, resetting its CSS or restoring an old playhead.
+                    self.evaluate("window.__tunerRefresh && window.__tunerRefresh()", on: webView)
+                    self.highlight(self.selectedLayerID, on: webView)
                 }
             }
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            if message.name == "tunerTransport", ready,
+               let value = message.body as? [String: Any],
+               let time = value["time"] as? Double,
+               let playing = value["playing"] as? Bool,
+               let command = value["token"] as? Int {
+                onPlayback(time, playing, command)
+                return
+            }
             guard message.name == "tunerLayer" else { return }
             let id = message.body as? String ?? ""
             guard !id.isEmpty else { return }
